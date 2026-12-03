@@ -249,6 +249,38 @@ namespace RudderStack.Test.Flush
             _mockRequestHandler.Verify(r => r.MakeRequest(It.IsAny<Batch>()), times: Times.Exactly(1));
         }
 
+        [Test]
+        public void FlushReturnsAfterOneFailedBatchCycleAndLeavesRemainingBatchesQueued()
+        {
+            var failedCount = 0;
+            _mockRequestHandler.Setup(r => r.MakeRequest(It.IsAny<Batch>()))
+                .Returns(() =>
+                {
+                    failedCount++;
+                    return Task.CompletedTask;
+                });
+
+            _handler.Dispose();
+            _handler = new AsyncIntervalFlushHandler(
+                new SimpleBatchFactory("TestKey"),
+                _mockRequestHandler.Object,
+                100,
+                1,
+                60000,
+                1,
+                null,
+                () => failedCount);
+
+            _ = _handler.Process(new Track("u1", "e1", null, null));
+            _ = _handler.Process(new Track("u2", "e2", null, null));
+            _ = _handler.Process(new Track("u3", "e3", null, null));
+
+            _handler.Flush();
+
+            // Stopped after the first failing batch cycle instead of blocking across all 3 queued batches
+            _mockRequestHandler.Verify(r => r.MakeRequest(It.IsAny<Batch>()), times: Times.Exactly(1));
+        }
+
         private string GetEventName(int size)
         {
             return string.Join("", Enumerable.Range(0, size).Select(_ => "a"));
