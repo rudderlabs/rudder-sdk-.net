@@ -21,11 +21,15 @@ namespace RudderStack.Flush
         /// </summary>
         private const int BatchMaxSize = 500 * 1024;
 
+        private const int DefaultFlushWaitTimeoutMillis = 55000;
+
         private readonly ConcurrentQueue<BaseAction> _queue;
         private readonly int _maxBatchSize;
         private readonly IBatchFactory _batchFactory;
         private readonly IRequestHandler _requestHandler;
         private readonly FailedHandler _onFailure;
+        private readonly Func<int> _getFailedCount;
+        private readonly int _flushWaitTimeoutMillis;
         private readonly int _maxQueueSize;
         private readonly CancellationTokenSource _continue;
         private readonly int _flushIntervalInMillis;
@@ -39,12 +43,16 @@ namespace RudderStack.Flush
             int maxBatchSize,
             int flushIntervalInMillis,
             int threads,
-            FailedHandler onFailure = null)
+            FailedHandler onFailure = null,
+            Func<int> getFailedCount = null,
+            int flushWaitTimeoutMillis = DefaultFlushWaitTimeoutMillis)
         {
             _queue = new ConcurrentQueue<BaseAction>();
             _batchFactory = batchFactory;
             _requestHandler = requestHandler;
             _onFailure = onFailure;
+            _getFailedCount = getFailedCount;
+            _flushWaitTimeoutMillis = flushWaitTimeoutMillis > 0 ? flushWaitTimeoutMillis : DefaultFlushWaitTimeoutMillis;
             _maxQueueSize = maxQueueSize;
             _maxBatchSize = maxBatchSize;
             _continue = new CancellationTokenSource();
@@ -62,7 +70,7 @@ namespace RudderStack.Flush
         }
 
 
-        private async Task PerformFlush()
+        private async Task PerformFlush(bool stopOnBatchFailure = false)
         {
             if (!_semaphore.WaitOne(1))
             {
@@ -72,7 +80,7 @@ namespace RudderStack.Flush
 
             try
             {
-                await FlushImpl();
+                await FlushImpl(stopOnBatchFailure).ConfigureAwait(false);
             }
             catch
             {
@@ -85,7 +93,7 @@ namespace RudderStack.Flush
         }
 
         /// <summary>
-        /// Blocks until all the messages are flushed
+        /// Blocks until queued messages are flushed, or returns after one retry cycle when delivery fails.
         /// </summary>
         public void Flush()
         {
@@ -94,17 +102,36 @@ namespace RudderStack.Flush
 
         public async Task FlushAsync()
         {
-            await PerformFlush().ConfigureAwait(false);
-            WaitWorkersToBeReleased();
+            await PerformFlush(stopOnBatchFailure: true).ConfigureAwait(false);
+            WaitWorkersToBeReleased(_flushWaitTimeoutMillis);
         }
 
-        private void WaitWorkersToBeReleased()
+        private void WaitWorkersToBeReleased(int timeoutMillis)
         {
-            for (var i = 0; i < _threads; i++) _semaphore.WaitOne();
-            _semaphore.Release(_threads);
+            var acquired = 0;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                for (var i = 0; i < _threads; i++)
+                {
+                    var remaining = (int)Math.Max(0, timeoutMillis - watch.ElapsedMilliseconds);
+                    if (!_semaphore.WaitOne(remaining))
+                    {
+                        break;
+                    }
+                    acquired++;
+                }
+            }
+            finally
+            {
+                if (acquired > 0)
+                {
+                    _semaphore.Release(acquired);
+                }
+            }
         }
 
-        private async Task FlushImpl()
+        private async Task FlushImpl(bool stopOnBatchFailure = false)
         {
             var current = new List<BaseAction>();
             var currentSize = 0;
@@ -132,12 +159,19 @@ namespace RudderStack.Flush
                         { "batch size", current.Count }
                     });
 
+                    var failedBefore = _getFailedCount != null ? _getFailedCount() : 0;
+
                     // make the request here
-                    await _requestHandler.MakeRequest(batch);
+                    await _requestHandler.MakeRequest(batch).ConfigureAwait(false);
 
                     // mark the current batch as null
                     current = new List<BaseAction>();
                     currentSize = 0;
+
+                    if (stopOnBatchFailure && _getFailedCount != null && _getFailedCount() > failedBefore)
+                    {
+                        break;
+                    }
                 }
             }
         }

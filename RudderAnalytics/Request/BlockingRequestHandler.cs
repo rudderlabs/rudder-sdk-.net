@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using RudderStack.Exception;
 using RudderStack.Model;
 using RudderStack.Stats;
@@ -199,9 +200,16 @@ namespace RudderStack.Request
                     { "batch size", batch.batch.Count }
                 });
 
-                // Retries with exponential backoff
+                // Retries with exponential backoff bounded to one retry cycle (< 1 minute by default)
                 int statusCode = (int)HttpStatusCode.OK;
+                string statusText = string.Empty;
                 string responseStr = "";
+                System.Exception lastException = null;
+                bool succeeded = false;
+                long maxCycleMillis = _client.Config.MaxRetryTime.HasValue
+                    ? Math.Max((long)_client.Config.MaxRetryTime.Value.TotalMilliseconds, 1000L)
+                    : 45000L;
+                Stopwatch cycleWatch = Stopwatch.StartNew();
 
                 while (!_backo.HasReachedMax)
                 {
@@ -222,25 +230,33 @@ namespace RudderStack.Request
                         watch.Stop();
                         Succeed(batch, watch.ElapsedMilliseconds);
                         statusCode = 200;
+                        succeeded = true;
                         break;
                     }
                     catch (WebException ex)
                     {
                         watch.Stop();
+                        lastException = ex;
 
                         var response = (HttpWebResponse)ex.Response;
-                        if(response != null && response.GetResponseStream() != null) {
-                        using (var reader = new System.IO.StreamReader(response.GetResponseStream(), ASCIIEncoding.ASCII)) {
-                            responseStr = reader.ReadToEnd(); 
-                        }
+                        responseStr = "";
+                        if (response != null && response.GetResponseStream() != null)
+                        {
+                            using (var reader = new System.IO.StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                            {
+                                responseStr = reader.ReadToEnd();
+                            }
                         }
                         statusCode = (response != null) ? (int)response.StatusCode : 0;
-                      if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || statusCode == 0)
+                        statusText = (response != null) ? (response.StatusDescription ?? response.StatusCode.ToString()) : string.Empty;
+                        if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || statusCode == 0)
                         {
-                            // If status code is greater than 500 and less than 600, it indicates server error
-                            // Error code 429 indicates rate limited.
-                            // Retry uploading in these cases.
-                            Thread.Sleep(_backo.AttemptTime());
+                            var delay = _backo.AttemptTime();
+                            if (cycleWatch.ElapsedMilliseconds + delay > maxCycleMillis)
+                            {
+                                break;
+                            }
+                            Thread.Sleep(delay);
                             if (statusCode == 429)
                             {
                                 Logger.Info($"Too many request at the moment CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
@@ -281,18 +297,21 @@ namespace RudderStack.Request
                     }
 
                     HttpResponseMessage response = null;
+                    responseStr = "";
+                    statusText = string.Empty;
                     bool retry = false;
                     try
                     {
                         response = await _httpClient.PostAsync(uri, content).ConfigureAwait(false);
                         if (response != null && response.Content != null)
                         {
-                            responseStr = await response.Content.ReadAsStringAsync();
+                            responseStr = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                         }
-
+                        lastException = null;
                     }
                     catch (TaskCanceledException e)
                     {
+                        lastException = e;
                         Logger.Info("HTTP Post failed with exception of type TaskCanceledException", new Dict
                         {
                             { "batch id", batch.MessageId },
@@ -303,6 +322,7 @@ namespace RudderStack.Request
                     }
                     catch (OperationCanceledException e)
                     {
+                        lastException = e;
                         Logger.Info("HTTP Post failed with exception of type OperationCanceledException", new Dict
                         {
                             { "batch id", batch.MessageId },
@@ -313,6 +333,7 @@ namespace RudderStack.Request
                     }
                     catch (HttpRequestException e)
                     {
+                        lastException = e;
                         Logger.Info("HTTP Post failed with exception of type HttpRequestException", new Dict
                         {
                             { "batch id", batch.MessageId },
@@ -323,6 +344,7 @@ namespace RudderStack.Request
                     }
                     catch (System.Exception e)
                     {
+                        lastException = e;
                         Logger.Info("HTTP Post failed with exception of type Exception", new Dict
                         {
                             { "batch id", batch.MessageId },
@@ -334,20 +356,29 @@ namespace RudderStack.Request
 
                     watch.Stop();
                     statusCode = response != null ? (int)response.StatusCode : 0;
+                    if (response != null)
+                    {
+                        statusText = !string.IsNullOrEmpty(response.ReasonPhrase)
+                            ? response.ReasonPhrase
+                            : response.StatusCode.ToString();
+                    }
 
-                    if (response != null && response.StatusCode == HttpStatusCode.OK)
+                    if (response != null && statusCode >= 200 && statusCode < 300)
                     {
                         Succeed(batch, watch.ElapsedMilliseconds);
+                        succeeded = true;
                         break;
                     }
                     else
                     {
                         if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || retry)
                         {
-                            // If status code is greater than 500 and less than 600, it indicates server error
-                            // Error code 429 indicates rate limited.
-                            // Retry uploading in these cases.
-                            await _backo.AttemptAsync();
+                            var delay = _backo.AttemptTime();
+                            if (cycleWatch.ElapsedMilliseconds + delay > maxCycleMillis)
+                            {
+                                break;
+                            }
+                            await Task.Delay(delay).ConfigureAwait(false);
                             if (statusCode == 429)
                             {
                                 Logger.Info($"Too many request at the moment CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
@@ -370,23 +401,31 @@ namespace RudderStack.Request
                         else
                         {
                             //HTTP status codes smaller than 500 or greater than 600 except for 429 are either Client errors or a correct status
-                            //This means it should not retry 
+                            //This means it should not retry
                             break;
                         }
                     }
 #endif
                 }
 
-                if (responseStr.Contains("Invalid JSON"))
+                if (!succeeded)
                 {
-                    var message = $"Received Invalid JSON as response back from the dataPlane with status code: {statusCode}, Please verify if the current version of your dataplane supports gzip compression of the request body";
-                    Logger.Error(message);
-                    Fail(batch, new APIException(statusCode.ToString(), message), watch.ElapsedMilliseconds);
-                }
-                else if (_backo.HasReachedMax || statusCode != (int)HttpStatusCode.OK)
-                {
-                    var message = $"Has Backoff reached max: {_backo.HasReachedMax} with number of Attempts:{_backo.CurrentAttempt},\n Status Code: {statusCode}\n, response message: {responseStr}";
-                    Fail(batch, new APIException(statusCode.ToString(), message), watch.ElapsedMilliseconds);
+                    string reason;
+                    if (responseStr.Contains("Invalid JSON"))
+                    {
+                        reason = $"Received Invalid JSON as response back from the dataPlane with status code: {statusCode}, Please verify if the current version of your dataplane supports gzip compression of the request body";
+                        Logger.Error(reason);
+                    }
+                    else
+                    {
+                        reason = ExtractServerReason(responseStr);
+                        if (string.IsNullOrEmpty(reason) && lastException != null)
+                        {
+                            reason = lastException.Message;
+                        }
+                    }
+
+                    Fail(batch, new APIException(statusCode, statusText, reason, lastException), watch.ElapsedMilliseconds);
                 }
             }
             catch (System.Exception e)
@@ -424,6 +463,45 @@ namespace RudderStack.Request
                 { "batch id", batch.MessageId },
                 { "duration (ms)", duration }
             });
+        }
+
+        private static string ExtractServerReason(string responseStr)
+        {
+            if (string.IsNullOrEmpty(responseStr))
+            {
+                return string.Empty;
+            }
+
+            var trimmed = responseStr.Trim();
+            if (trimmed.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                var token = JToken.Parse(trimmed);
+                if (token is JObject obj)
+                {
+                    var reasonToken = obj["error"] ?? obj["message"];
+                    if (reasonToken != null && reasonToken.Type != JTokenType.Null)
+                    {
+                        var extracted = reasonToken.Type == JTokenType.String
+                            ? reasonToken.Value<string>()
+                            : reasonToken.ToString(Formatting.None);
+                        if (!string.IsNullOrEmpty(extracted) && extracted.Trim().Length > 0)
+                        {
+                            return extracted.Trim();
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // Fall back to raw response body when the server did not return JSON.
+            }
+
+            return trimmed;
         }
 
         private string BasicAuthHeader(string user, string pass)
