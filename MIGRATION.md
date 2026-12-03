@@ -76,7 +76,7 @@ client.Failed += (action, exception) =>
 
 ## 3. Bounded `Flush()` Behavior
 
-- Each foreground flush shares a single 45-second deadline across active HTTP requests, response body reads, retry delays, and worker waits (staying under one minute).
-- When a batch hits a retryable failure (`429`, `5xx`, or transport timeout/error) and exhausts the flush cycle, `Flush()` / `FlushAsync()` reports the failure through `Failed`, retains that batch in the retry queue, and returns control so the background flush timer retries and delivers it once the endpoint recovers.
+- In asynchronous mode (`async: true`, the default), each foreground `Flush()` / `FlushAsync()` shares a single 45-second deadline across active HTTP requests, response body reads, retry delays, and worker waits (staying under one minute).
+- When a batch hits a retryable failure (`429`, `5xx`, or transport timeout/error) and exhausts the flush cycle, `Flush()` / `FlushAsync()` reports the failure through `Failed`, retains that batch in the retry queue, and returns control so the background flush timer retries it while fresh queued batches still get a turn on subsequent timer ticks.
 - Permanent HTTP failures (such as `400` or `401`) are reported through `Failed` and are not re-queued; remaining queued batches continue on the background flush timer.
-- When delivery succeeds, `Flush()` drains all queued batches as before.
+- Even when attempted batches succeed, a foreground `Flush()` can return with remaining events still queued if the 45-second foreground deadline expires. Keep the client alive (do not dispose it immediately) if you want the asynchronous background timer to drain remaining queued or retained batches.
