@@ -77,5 +77,66 @@ namespace RudderStack.Test.Request
             StringAssert.Contains("Connection refused", captured.Message);
             client.Dispose();
         }
+
+        [Test]
+        public async Task PreservesServerInvalidJsonDetailInReason()
+        {
+            var mockHttp = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+            mockHttp.Protected().Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>()
+            ).ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                ReasonPhrase = "Bad Request",
+                Content = new StringContent("{\"error\":\"Invalid JSON: events[0].context must be an object\"}", Encoding.UTF8, "application/json")
+            });
+
+            var client = new RudderClient("key", new RudderConfig("https://dataplane.test"));
+            APIException captured = null;
+            client.Failed += (action, ex) => captured = ex as APIException;
+
+            var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(5), new HttpClient(mockHttp.Object), new Backo(max: 200, jitter: 0));
+            var batch = new Batch("key", new List<BaseAction> { new Track("user-1", "TestEvent", null, null) });
+
+            var outcome = await handler.MakeRequestWithOutcome(batch, null);
+
+            Assert.AreEqual(BatchRequestOutcome.PermanentFailure, outcome);
+            Assert.IsNotNull(captured);
+            Assert.AreEqual(400, captured.StatusCode);
+            Assert.AreEqual("Invalid JSON: events[0].context must be an object", captured.Reason);
+            client.Dispose();
+        }
+
+        [Test]
+        public async Task CancelsStalledHttpRequestWhenDeadlineBudgetExpires()
+        {
+            var mockHttp = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+            mockHttp.Protected().Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>()
+            ).Returns(async (HttpRequestMessage req, CancellationToken ct) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            });
+
+            var client = new RudderClient("key", new RudderConfig("https://dataplane.test"));
+            APIException captured = null;
+            client.Failed += (action, ex) => captured = ex as APIException;
+
+            var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(10), new HttpClient(mockHttp.Object), new Backo(max: 5000, jitter: 0));
+            var batch = new Batch("key", new List<BaseAction> { new Track("user-1", "TestEvent", null, null) });
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var outcome = await handler.MakeRequestWithOutcome(batch, TimeSpan.FromMilliseconds(150));
+            watch.Stop();
+
+            Assert.AreEqual(BatchRequestOutcome.RetryableFailure, outcome);
+            Assert.Less(watch.ElapsedMilliseconds, 1000);
+            Assert.IsNotNull(captured);
+            client.Dispose();
+        }
     }
 }
