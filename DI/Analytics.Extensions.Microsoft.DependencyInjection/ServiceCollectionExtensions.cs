@@ -6,13 +6,13 @@ namespace RudderStack
 {
     public static class ServiceCollectionExtensions
     {
-        public static IServiceCollection AddAnalytics(this IServiceCollection services, string writeKey) =>
-            AddAnalytics(services, writeKey, null);
+        public static IServiceCollection AddAnalytics(this IServiceCollection services, string writeKey, string dataPlaneUrl) =>
+            AddAnalytics(services, writeKey, dataPlaneUrl, null);
 
-        public static IServiceCollection AddAnalytics(this IServiceCollection services, string writeKey,
+        public static IServiceCollection AddAnalytics(this IServiceCollection services, string writeKey, string dataPlaneUrl,
             Action<RudderConfig> configuration)
         {
-            var config = new RudderConfig();
+            var config = new RudderConfig(dataPlaneUrl);
             configuration?.Invoke(config);
 
             var client = new RudderClient(writeKey, config);

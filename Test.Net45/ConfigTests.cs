@@ -11,7 +11,7 @@ namespace RudderStack.Test
         [SetUp]
         public void Init()
         {
-            _config = new RudderConfig();
+            _config = new RudderConfig("https://dataplane.test");
         }
 
         [Test]

@@ -20,13 +20,13 @@ namespace Test.Net50
         [SetUp]
         public void Init()
         {
-            _client = new RudderClient("foo", new RudderConfig(), Mock.Of<IRequestHandler>());
+            _client = new RudderClient("foo", new RudderConfig("https://dataplane.test"), Mock.Of<IRequestHandler>());
         }
 
         [Test]
         public void InitializationThrowsInvalidOperationExceptionWhenWriteKeyIsEmpty()
         {
-            var ex = Assert.Throws<InvalidOperationException>(() => new RudderClient(""));
+            var ex = Assert.Throws<InvalidOperationException>(() => new RudderClient("", "https://dataplane.test"));
             Assert.AreEqual("Please supply a valid writeKey to initialize.", ex.Message);
         }
 
@@ -190,7 +190,7 @@ namespace Test.Net50
         [Test]
         public void ClientUsesFakeRequestHandlerWhenSendIsFalse()
         {
-            var client = new RudderClient("writeKey", new RudderConfig(send: false));
+            var client = new RudderClient("writeKey", new RudderConfig("https://dataplane.test", send: false));
 
             var flushHandler = GetPrivateFieldValue<AsyncIntervalFlushHandler>(client, "_flushHandler");
 
@@ -202,7 +202,7 @@ namespace Test.Net50
         [Test]
         public void ClientUsesBlockingRequestHandlerWhenSendIsTrue()
         {
-            var client = new RudderClient("writeKey", new RudderConfig(send: true));
+            var client = new RudderClient("writeKey", new RudderConfig("https://dataplane.test", send: true));
 
             var flushHandler = GetPrivateFieldValue<AsyncIntervalFlushHandler>(client, "_flushHandler");
 
