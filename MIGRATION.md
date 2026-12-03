@@ -12,16 +12,18 @@ In 2.x, `RudderConfig` defaulted `dataPlaneUrl` to `https://hosted.rudderlabs.co
 
 In 3.0, there is **no default data plane URL**:
 
-- `new RudderConfig(dataPlaneUrl)` requires a non-empty `dataPlaneUrl` with a host and throws `ArgumentException` naming `dataPlaneUrl` when missing, blank, or scheme-only.
-- `RudderConfig.SetHost(host)` validates the value with the same rule and throws `ArgumentException` when blank or scheme-only.
+- `new RudderConfig(dataPlaneUrl)` requires a valid `http://` or `https://` `dataPlaneUrl` with a host and throws `ArgumentException` naming `dataPlaneUrl` when missing, blank, scheme-only, missing a scheme, or invalid.
+- `RudderConfig.SetHost(host)` validates the value with the same rule and throws `ArgumentException` when invalid.
 - `new RudderClient(writeKey)` is replaced by `new RudderClient(writeKey, dataPlaneUrl)` (and `new RudderClient(writeKey, config)` throws `ArgumentNullException` when `config` is `null`).
 - `RudderAnalytics.Initialize(writeKey)` is replaced by `RudderAnalytics.Initialize(writeKey, dataPlaneUrl)` (alongside `RudderAnalytics.Initialize(writeKey, config)`).
 - DI extensions `AddAnalytics(...)` now require either `dataPlaneUrl` or a non-null `RudderConfig`.
+- **Precompiled integrations / class libraries:** In C#, optional parameter defaults are compiled into the calling assembly. Any precompiled library built against v2 that invoked `new RudderConfig()` with the default parameter keeps embedding `https://hosted.rudderlabs.com` even if the host application upgrades the SDK package. Update and rebuild those libraries against v3 with an explicit `dataPlaneUrl`.
 
 ### Before (2.x)
 
 ```csharp
 using RudderStack;
+using RudderStack.Extensions; // From the RudderAnalytics NuGet package
 
 RudderAnalytics.Initialize("YOUR_WRITE_KEY");
 var client = new RudderClient("YOUR_WRITE_KEY", new RudderConfig());
@@ -32,6 +34,7 @@ services.AddAnalytics("YOUR_WRITE_KEY");
 
 ```csharp
 using RudderStack;
+using RudderStack.Extensions; // From the RudderAnalytics NuGet package
 
 RudderAnalytics.Initialize("YOUR_WRITE_KEY", "https://your-dataplane-url.example");
 var client = new RudderClient(
@@ -73,6 +76,7 @@ client.Failed += (action, exception) =>
 
 ## 3. Bounded `Flush()` Behavior
 
-- Each batch retry cycle is bounded under one minute by default (45 seconds unless overridden via `maxRetryTime`).
-- When a batch fails after exhausting its retry cycle during `Flush()` / `FlushAsync()`, `Flush()` reports the error through `Failed` and returns control instead of blocking across every remaining queued batch; remaining queued batches continue on the background flush timer.
+- Each foreground flush shares a single 45-second deadline across active HTTP requests, response body reads, retry delays, and worker waits (staying under one minute).
+- When a batch hits a retryable failure (`429`, `5xx`, or transport timeout/error) and exhausts the flush cycle, `Flush()` / `FlushAsync()` reports the failure through `Failed`, retains that batch in the retry queue, and returns control so the background flush timer retries and delivers it once the endpoint recovers.
+- Permanent HTTP failures (such as `400` or `401`) are reported through `Failed` and are not re-queued; remaining queued batches continue on the background flush timer.
 - When delivery succeeds, `Flush()` drains all queued batches as before.
