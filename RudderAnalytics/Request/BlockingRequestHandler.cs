@@ -34,8 +34,9 @@ namespace RudderStack.Request
         protected override WebRequest GetWebRequest(Uri address)
         {
             WebRequest w = base.GetWebRequest(address);
-            if (Timeout.Milliseconds != 0)
-                w.Timeout = Convert.ToInt32(Timeout.Milliseconds);
+            var timeoutMillis = Convert.ToInt32(Timeout.TotalMilliseconds);
+            if (timeoutMillis > 0)
+                w.Timeout = timeoutMillis;
             return w;
         }
     }
@@ -73,8 +74,10 @@ namespace RudderStack.Request
     }
 #endif
 
-    internal class BlockingRequestHandler : IRequestHandler
+    internal class BlockingRequestHandler : IOutcomeRequestHandler
     {
+        internal const long DefaultMaxCycleMillis = 45000L;
+
         /// <summary>
         /// RudderStack client to mark statistics
         /// </summary>
@@ -82,7 +85,7 @@ namespace RudderStack.Request
 
         private readonly Backo _backo;
 
-        private readonly int _maxBackOffDuration;
+        private readonly long _maxCycleMillis;
 
 #if NET35
         private readonly IHttpClient _httpClient;
@@ -103,13 +106,14 @@ namespace RudderStack.Request
         }
 #if NET35
 
-        internal BlockingRequestHandler(RudderClient client, TimeSpan timeout, IHttpClient httpClient, Backo backo)
+        internal BlockingRequestHandler(RudderClient client, TimeSpan timeout, IHttpClient httpClient, Backo backo, long maxCycleMillis = DefaultMaxCycleMillis)
 #else
-        internal BlockingRequestHandler(RudderClient client, TimeSpan timeout, HttpClient httpClient, Backo backo)
+        internal BlockingRequestHandler(RudderClient client, TimeSpan timeout, HttpClient httpClient, Backo backo, long maxCycleMillis = DefaultMaxCycleMillis)
 #endif
         {
             this._client = client;
             _backo = backo;
+            _maxCycleMillis = maxCycleMillis > 0 ? maxCycleMillis : DefaultMaxCycleMillis;
 
             this.Timeout = timeout;
 
@@ -150,7 +154,12 @@ namespace RudderStack.Request
 #endif
         }
 
-        public async Task MakeRequest(Batch batch)
+        public Task MakeRequest(Batch batch)
+        {
+            return MakeRequestWithOutcome(batch, null);
+        }
+
+        public async Task<BatchRequestOutcome> MakeRequestWithOutcome(Batch batch, TimeSpan? deadlineBudget)
         {
             Stopwatch watch = new Stopwatch();
             _backo.Reset();
@@ -206,15 +215,39 @@ namespace RudderStack.Request
                 string responseStr = "";
                 System.Exception lastException = null;
                 bool succeeded = false;
-                long maxCycleMillis = _client.Config.MaxRetryTime.HasValue
-                    ? Math.Max((long)_client.Config.MaxRetryTime.Value.TotalMilliseconds, 1000L)
-                    : 45000L;
+                bool retryableFailure = false;
+                long maxCycleMillis = _maxCycleMillis;
+                if (deadlineBudget.HasValue)
+                {
+                    var budgetMillis = Math.Max(1L, (long)deadlineBudget.Value.TotalMilliseconds);
+                    if (budgetMillis < maxCycleMillis)
+                    {
+                        maxCycleMillis = budgetMillis;
+                    }
+                }
                 Stopwatch cycleWatch = Stopwatch.StartNew();
+                int attemptsMade = 0;
 
                 while (!_backo.HasReachedMax)
                 {
+                    long remainingBeforeAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
+                    if (attemptsMade > 0 && remainingBeforeAttempt <= 0)
+                    {
+                        break;
+                    }
+                    attemptsMade++;
+                    int attemptBudgetMillis = (int)Math.Max(1L, Math.Min(int.MaxValue, remainingBeforeAttempt));
 #if NET35
                     watch.Start();
+                    HttpClient net35Client = _httpClient as HttpClient;
+                    TimeSpan previousTimeout = net35Client != null ? net35Client.Timeout : Timeout;
+                    if (net35Client != null)
+                    {
+                        var perAttemptTimeout = Timeout.TotalMilliseconds > 0
+                            ? Math.Min(Timeout.TotalMilliseconds, attemptBudgetMillis)
+                            : attemptBudgetMillis;
+                        net35Client.Timeout = TimeSpan.FromMilliseconds(Math.Max(1.0, perAttemptTimeout));
+                    }
 
                     try
                     {
@@ -251,8 +284,10 @@ namespace RudderStack.Request
                         statusText = (response != null) ? (response.StatusDescription ?? response.StatusCode.ToString()) : string.Empty;
                         if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || statusCode == 0)
                         {
+                            retryableFailure = true;
                             var delay = _backo.AttemptTime();
-                            if (cycleWatch.ElapsedMilliseconds + delay > maxCycleMillis)
+                            long remainingAfterAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
+                            if (remainingAfterAttempt <= 0 || delay >= remainingAfterAttempt)
                             {
                                 break;
                             }
@@ -279,11 +314,19 @@ namespace RudderStack.Request
                         }
                         else
                         {
+                            retryableFailure = false;
                             //If status code is greater or equal than 400 but not 429 should indicate is client error.
                             //All other types of HTTP Status code are not errors (Between 100 and 399)
                             break;
                         }
 
+                    }
+                    finally
+                    {
+                        if (net35Client != null)
+                        {
+                            net35Client.Timeout = previousTimeout;
+                        }
                     }
 
 #else
@@ -302,12 +345,18 @@ namespace RudderStack.Request
                     bool retry = false;
                     try
                     {
-                        response = await _httpClient.PostAsync(uri, content).ConfigureAwait(false);
-                        if (response != null && response.Content != null)
+                        using (var attemptCts = new CancellationTokenSource(attemptBudgetMillis))
                         {
-                            responseStr = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            response = await _httpClient.PostAsync(uri, content, attemptCts.Token).ConfigureAwait(false);
+                            if (response != null && response.Content != null)
+                            {
+                                using (attemptCts.Token.Register(() => response.Dispose()))
+                                {
+                                    responseStr = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                }
+                            }
+                            lastException = null;
                         }
-                        lastException = null;
                     }
                     catch (TaskCanceledException e)
                     {
@@ -373,8 +422,10 @@ namespace RudderStack.Request
                     {
                         if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || retry)
                         {
+                            retryableFailure = true;
                             var delay = _backo.AttemptTime();
-                            if (cycleWatch.ElapsedMilliseconds + delay > maxCycleMillis)
+                            long remainingAfterAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
+                            if (remainingAfterAttempt <= 0 || delay >= remainingAfterAttempt)
                             {
                                 break;
                             }
@@ -400,6 +451,7 @@ namespace RudderStack.Request
                         }
                         else
                         {
+                            retryableFailure = false;
                             //HTTP status codes smaller than 500 or greater than 600 except for 429 are either Client errors or a correct status
                             //This means it should not retry
                             break;
@@ -410,28 +462,28 @@ namespace RudderStack.Request
 
                 if (!succeeded)
                 {
-                    string reason;
+                    string reason = ExtractServerReason(responseStr);
+                    if (string.IsNullOrEmpty(reason) && lastException != null)
+                    {
+                        reason = lastException.Message;
+                    }
+
                     if (responseStr.Contains("Invalid JSON"))
                     {
-                        reason = $"Received Invalid JSON as response back from the dataPlane with status code: {statusCode}, Please verify if the current version of your dataplane supports gzip compression of the request body";
-                        Logger.Error(reason);
-                    }
-                    else
-                    {
-                        reason = ExtractServerReason(responseStr);
-                        if (string.IsNullOrEmpty(reason) && lastException != null)
-                        {
-                            reason = lastException.Message;
-                        }
+                        Logger.Error($"Received Invalid JSON as response back from the dataPlane with status code: {statusCode}, Please verify if the current version of your dataplane supports gzip compression of the request body");
                     }
 
                     Fail(batch, new APIException(statusCode, statusText, reason, lastException), watch.ElapsedMilliseconds);
+                    return retryableFailure ? BatchRequestOutcome.RetryableFailure : BatchRequestOutcome.PermanentFailure;
                 }
+
+                return BatchRequestOutcome.Succeeded;
             }
             catch (System.Exception e)
             {
                 watch.Stop();
                 Fail(batch, e, watch.ElapsedMilliseconds);
+                return BatchRequestOutcome.PermanentFailure;
             }
         }
 

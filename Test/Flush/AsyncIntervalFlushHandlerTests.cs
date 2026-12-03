@@ -250,35 +250,121 @@ namespace RudderStack.Test.Flush
         }
 
         [Test]
-        public void FlushReturnsAfterOneFailedBatchCycleAndLeavesRemainingBatchesQueued()
+        public async Task FlushRetainsRetryableBatchForBackgroundRecovery()
         {
-            var failedCount = 0;
-            _mockRequestHandler.Setup(r => r.MakeRequest(It.IsAny<Batch>()))
-                .Returns(() =>
+            var outcomeHandler = new Mock<IOutcomeRequestHandler>();
+            var callCount = 0;
+            var deliveredBatches = new List<Batch>();
+            outcomeHandler
+                .Setup(r => r.MakeRequestWithOutcome(It.IsAny<Batch>(), It.IsAny<TimeSpan?>()))
+                .Returns((Batch b, TimeSpan? budget) =>
                 {
-                    failedCount++;
-                    return Task.CompletedTask;
+                    callCount++;
+                    if (callCount == 1)
+                    {
+                        return Task.FromResult(BatchRequestOutcome.RetryableFailure);
+                    }
+                    deliveredBatches.Add(b);
+                    return Task.FromResult(BatchRequestOutcome.Succeeded);
                 });
 
             _handler.Dispose();
             _handler = new AsyncIntervalFlushHandler(
                 new SimpleBatchFactory("TestKey"),
-                _mockRequestHandler.Object,
+                outcomeHandler.Object,
+                100,
+                1,
+                100,
+                1);
+
+            var track = new Track("u1", "RecoverEvent", null, null);
+            await _handler.Process(track);
+
+            await _handler.FlushAsync();
+            Assert.AreEqual(1, callCount);
+            Assert.AreEqual(0, deliveredBatches.Count);
+
+            // Background timer should retry the retained batch and deliver it once healthy.
+            await Task.Delay(350);
+            Assert.GreaterOrEqual(callCount, 2);
+            Assert.AreEqual(1, deliveredBatches.Count);
+            Assert.AreEqual(track.MessageId, deliveredBatches[0].batch[0].MessageId);
+        }
+
+        [Test]
+        public async Task UnrelatedOversizedFailureDoesNotStopSuccessfulFlush()
+        {
+            var outcomeHandler = new Mock<IOutcomeRequestHandler>();
+            var sent = 0;
+            outcomeHandler
+                .Setup(r => r.MakeRequestWithOutcome(It.IsAny<Batch>(), It.IsAny<TimeSpan?>()))
+                .Returns(async (Batch b, TimeSpan? budget) =>
+                {
+                    sent++;
+                    if (sent == 1)
+                    {
+                        // Simulate another thread submitting an oversized action while batch 1 is in flight.
+                        await _handler.Process(new Track("u-big", GetEventName(33 * 1024), null, null));
+                    }
+                    return BatchRequestOutcome.Succeeded;
+                });
+
+            var oversizedReported = 0;
+            _handler.Dispose();
+            _handler = new AsyncIntervalFlushHandler(
+                new SimpleBatchFactory("TestKey"),
+                outcomeHandler.Object,
                 100,
                 1,
                 60000,
                 1,
+                (a, e) => oversizedReported++);
+
+            await _handler.Process(new Track("u1", "e1", null, null));
+            await _handler.Process(new Track("u2", "e2", null, null));
+
+            await _handler.FlushAsync();
+
+            Assert.AreEqual(1, oversizedReported);
+            Assert.AreEqual(2, sent);
+        }
+
+        [Test]
+        public async Task DisposeAfterTimedFlushWaitDoesNotThrowWhenActiveWorkerCompletes()
+        {
+            var started = new TaskCompletionSource<bool>();
+            var release = new TaskCompletionSource<bool>();
+            var outcomeHandler = new Mock<IOutcomeRequestHandler>();
+            outcomeHandler
+                .Setup(r => r.MakeRequestWithOutcome(It.IsAny<Batch>(), It.IsAny<TimeSpan?>()))
+                .Returns(async (Batch b, TimeSpan? budget) =>
+                {
+                    started.TrySetResult(true);
+                    await release.Task;
+                    return BatchRequestOutcome.Succeeded;
+                });
+
+            _handler.Dispose();
+            _handler = new AsyncIntervalFlushHandler(
+                new SimpleBatchFactory("TestKey"),
+                outcomeHandler.Object,
+                1,
+                1,
+                60000,
+                1,
                 null,
-                () => failedCount);
+                flushWaitTimeoutMillis: 40);
 
-            _ = _handler.Process(new Track("u1", "e1", null, null));
-            _ = _handler.Process(new Track("u2", "e2", null, null));
-            _ = _handler.Process(new Track("u3", "e3", null, null));
+            await _handler.Process(new Track("u1", "e1", null, null));
+            await started.Task;
 
-            _handler.Flush();
+            // Flush returns early after the short wait timeout while the worker holds the semaphore.
+            await _handler.FlushAsync();
 
-            // Stopped after the first failing batch cycle instead of blocking across all 3 queued batches
-            _mockRequestHandler.Verify(r => r.MakeRequest(It.IsAny<Batch>()), times: Times.Exactly(1));
+            // Dispose while the worker is still active, then let the worker finish cleanly.
+            _handler.Dispose();
+            release.TrySetResult(true);
+            await Task.Delay(100);
         }
 
         private string GetEventName(int size)
