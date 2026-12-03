@@ -89,7 +89,7 @@ namespace RudderStack
 
             if (config.Async)
             {
-                _flushHandler = new AsyncIntervalFlushHandler(batchFactory, requestHandler, config.MaxQueueSize, config.FlushAt, config.FlushIntervalInMillis, config.Threads, RaiseFailure);
+                _flushHandler = new AsyncIntervalFlushHandler(batchFactory, requestHandler, config.MaxQueueSize, config.FlushAt, config.FlushIntervalInMillis, config.Threads, RaiseFailure, () => this.Statistics.Failed);
             }
             else
                 _flushHandler = new BlockingFlushHandler(batchFactory, requestHandler);
