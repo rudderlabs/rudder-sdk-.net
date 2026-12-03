@@ -10,7 +10,7 @@ dotnet add package RudderAnalytics
 
 ## Initialize the client
 
-Use the write key and data plane URL from your RudderStack dashboard.
+Use the write key and data plane URL from your RudderStack dashboard. `dataPlaneUrl` is required (there is no default host); missing or blank values throw `ArgumentException`.
 
 ```csharp
 using RudderStack;
@@ -20,6 +20,8 @@ RudderAnalytics.Initialize(
     new RudderConfig(dataPlaneUrl: DATA_PLANE_URL)
 );
 ```
+
+Subscribe to `RudderAnalytics.Client.Failed` to inspect failed sends (`APIException` carries `StatusCode`, `StatusText`, and `Reason`). The SDK never exits the process.
 
 ## Send events
 
@@ -45,6 +47,7 @@ RudderAnalytics.Initialize(
 ## Links
 
 - [Documentation](https://www.rudderstack.com/docs/sources/event-streams/sdks/rudderstack-dotnet-sdk/)
+- [Migration guide (v2 to v3)](https://github.com/rudderlabs/rudder-sdk-.net/blob/master/MIGRATION.md)
 - [Source code and issues](https://github.com/rudderlabs/rudder-sdk-.net)
 - [Changelog](https://github.com/rudderlabs/rudder-sdk-.net/blob/master/CHANGELOG.md)
 
