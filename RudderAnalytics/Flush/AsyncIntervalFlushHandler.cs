@@ -36,9 +36,10 @@ namespace RudderStack.Flush
         private readonly int _flushIntervalInMillis;
         private readonly int _threads;
         private readonly Semaphore _semaphore;
+        private readonly object _semaphoreLock = new object();
         private int _semaphoreUsers;
-        private int _disposed;
-        private int _semaphoreDisposed;
+        private bool _disposed;
+        private bool _semaphoreDisposed;
         private Timer _timer;
 
         internal AsyncIntervalFlushHandler(IBatchFactory batchFactory,
@@ -74,27 +75,30 @@ namespace RudderStack.Flush
 
         private bool TryEnterSemaphoreScope()
         {
-            Interlocked.Increment(ref _semaphoreUsers);
-            if (Interlocked.CompareExchange(ref _disposed, 0, 0) != 0)
+            lock (_semaphoreLock)
             {
-                ExitSemaphoreScope();
-                return false;
+                if (_disposed)
+                {
+                    return false;
+                }
+                _semaphoreUsers++;
+                return true;
             }
-            return true;
         }
 
         private void ExitSemaphoreScope()
         {
-            if (Interlocked.Decrement(ref _semaphoreUsers) == 0
-                && Interlocked.CompareExchange(ref _disposed, 0, 0) != 0)
+            bool shouldDispose = false;
+            lock (_semaphoreLock)
             {
-                DisposeSemaphoreOnce();
+                _semaphoreUsers--;
+                if (_semaphoreUsers == 0 && _disposed && !_semaphoreDisposed)
+                {
+                    _semaphoreDisposed = true;
+                    shouldDispose = true;
+                }
             }
-        }
-
-        private void DisposeSemaphoreOnce()
-        {
-            if (Interlocked.CompareExchange(ref _semaphoreDisposed, 1, 0) == 0)
+            if (shouldDispose)
             {
 #if !NET35
                 _semaphore?.Dispose();
@@ -186,7 +190,8 @@ namespace RudderStack.Flush
         {
             var current = new List<BaseAction>();
             var currentSize = 0;
-            while ((!_retryBatches.IsEmpty || !_queue.IsEmpty) && !_continue.Token.IsCancellationRequested)
+            var remainingRetryBatches = _retryBatches.Count;
+            while ((remainingRetryBatches > 0 || !_queue.IsEmpty) && !_continue.Token.IsCancellationRequested)
             {
                 if (flushWatch != null && flushDeadlineMillis > 0 && flushWatch.ElapsedMilliseconds >= flushDeadlineMillis)
                 {
@@ -194,8 +199,15 @@ namespace RudderStack.Flush
                 }
 
                 Batch batch = null;
-                if (!_retryBatches.TryDequeue(out batch))
+                bool fromRetryQueue = false;
+                if (remainingRetryBatches > 0 && _retryBatches.TryDequeue(out batch))
                 {
+                    remainingRetryBatches--;
+                    fromRetryQueue = true;
+                }
+                else
+                {
+                    remainingRetryBatches = 0;
                     do
                     {
                         if (!_queue.TryDequeue(out var action)) break;
@@ -246,7 +258,13 @@ namespace RudderStack.Flush
                     {
                         // Retain retryable batches for background recovery on the next flush interval.
                         _retryBatches.Enqueue(batch);
-                        break;
+                        if (stopOnBatchFailure || !fromRetryQueue)
+                        {
+                            break;
+                        }
+                        // On background ticks, allow fresh queued batches a turn instead of
+                        // letting one failing retained batch starve the rest of the queue.
+                        continue;
                     }
 
                     if (stopOnBatchFailure && outcome == BatchRequestOutcome.PermanentFailure)
@@ -296,15 +314,29 @@ namespace RudderStack.Flush
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            bool shouldDispose = false;
+            lock (_semaphoreLock)
             {
-                Logger.Debug("Disposing AsyncIntervalFlushHandler");
-                _timer?.Dispose();
-                _continue?.Cancel();
-                if (Interlocked.CompareExchange(ref _semaphoreUsers, 0, 0) == 0)
+                if (_disposed)
                 {
-                    DisposeSemaphoreOnce();
+                    return;
                 }
+                _disposed = true;
+                if (_semaphoreUsers == 0 && !_semaphoreDisposed)
+                {
+                    _semaphoreDisposed = true;
+                    shouldDispose = true;
+                }
+            }
+
+            Logger.Debug("Disposing AsyncIntervalFlushHandler");
+            _timer?.Dispose();
+            _continue?.Cancel();
+            if (shouldDispose)
+            {
+#if !NET35
+                _semaphore?.Dispose();
+#endif
             }
         }
 

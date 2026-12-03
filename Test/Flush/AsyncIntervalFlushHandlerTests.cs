@@ -367,6 +367,49 @@ namespace RudderStack.Test.Flush
             await Task.Delay(100);
         }
 
+        [Test]
+        public async Task RepeatedlyFailingRetainedBatchDoesNotStarveFreshBatches()
+        {
+            var outcomeHandler = new Mock<IOutcomeRequestHandler>();
+            var deliveredEventNames = new List<string>();
+            outcomeHandler
+                .Setup(r => r.MakeRequestWithOutcome(It.IsAny<Batch>(), It.IsAny<TimeSpan?>()))
+                .Returns((Batch b, TimeSpan? budget) =>
+                {
+                    var track = b.batch[0] as Track;
+                    if (track != null && track.EventName == "FailingA")
+                    {
+                        return Task.FromResult(BatchRequestOutcome.RetryableFailure);
+                    }
+                    if (track != null)
+                    {
+                        deliveredEventNames.Add(track.EventName);
+                    }
+                    return Task.FromResult(BatchRequestOutcome.Succeeded);
+                });
+
+            _handler.Dispose();
+            _handler = new AsyncIntervalFlushHandler(
+                new SimpleBatchFactory("TestKey"),
+                outcomeHandler.Object,
+                100,
+                1,
+                80,
+                1);
+
+            await _handler.Process(new Track("u1", "FailingA", null, null));
+            await _handler.Process(new Track("u2", "FreshB", null, null));
+            await _handler.Process(new Track("u3", "FreshC", null, null));
+
+            // First flush attempts FailingA and retains it; subsequent background timer tick
+            // retries FailingA and still delivers FreshB and FreshC instead of starving them.
+            await _handler.FlushAsync();
+            await Task.Delay(300);
+
+            CollectionAssert.Contains(deliveredEventNames, "FreshB");
+            CollectionAssert.Contains(deliveredEventNames, "FreshC");
+        }
+
         private string GetEventName(int size)
         {
             return string.Join("", Enumerable.Range(0, size).Select(_ => "a"));

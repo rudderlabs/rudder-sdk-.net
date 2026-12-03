@@ -138,5 +138,65 @@ namespace RudderStack.Test.Request
             Assert.IsNotNull(captured);
             client.Dispose();
         }
+
+        private sealed class SlowBodyContent : HttpContent
+        {
+            private readonly int _delayMillis;
+
+            public SlowBodyContent(int delayMillis)
+            {
+                _delayMillis = delayMillis;
+            }
+
+            protected override async Task SerializeToStreamAsync(System.IO.Stream stream, TransportContext context)
+            {
+                await Task.Delay(_delayMillis);
+                var bytes = Encoding.UTF8.GetBytes("{\"error\":\"late\"}");
+                await stream.WriteAsync(bytes, 0, bytes.Length);
+            }
+
+            protected override bool TryComputeLength(out long length)
+            {
+                length = -1;
+                return false;
+            }
+        }
+
+        [Test]
+        public async Task SlowResponseBodyPreserves200SuccessAnd401PermanentFailure()
+        {
+            var statusToReturn = HttpStatusCode.OK;
+            var mockHttp = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+            mockHttp.Protected().Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>()
+            ).ReturnsAsync(() => new HttpResponseMessage(statusToReturn)
+            {
+                ReasonPhrase = statusToReturn == HttpStatusCode.OK ? "OK" : "Unauthorized",
+                Content = new SlowBodyContent(1500)
+            });
+
+            var client = new RudderClient("key", new RudderConfig("https://dataplane.test"));
+            APIException captured = null;
+            client.Failed += (action, ex) => captured = ex as APIException;
+
+            var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(5), new HttpClient(mockHttp.Object), new Backo(max: 200, jitter: 0));
+            var batch1 = new Batch("key", new List<BaseAction> { new Track("user-1", "OkSlowBody", null, null) });
+            var okOutcome = await handler.MakeRequestWithOutcome(batch1, TimeSpan.FromMilliseconds(150));
+
+            Assert.AreEqual(BatchRequestOutcome.Succeeded, okOutcome);
+            Assert.IsNull(captured);
+
+            statusToReturn = HttpStatusCode.Unauthorized;
+            var batch2 = new Batch("key", new List<BaseAction> { new Track("user-1", "UnauthSlowBody", null, null) });
+            var unauthOutcome = await handler.MakeRequestWithOutcome(batch2, TimeSpan.FromMilliseconds(150));
+
+            Assert.AreEqual(BatchRequestOutcome.PermanentFailure, unauthOutcome);
+            Assert.IsNotNull(captured);
+            Assert.AreEqual(401, captured.StatusCode);
+            Assert.AreEqual("Unauthorized", captured.StatusText);
+            client.Dispose();
+        }
     }
 }

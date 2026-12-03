@@ -29,7 +29,30 @@ namespace RudderStack.Request
 
     internal class HttpClient : WebClient, IHttpClient
     {
+        private WebRequest _activeRequest;
+
         public TimeSpan Timeout { get; set; }
+
+        public void AbortActiveRequest()
+        {
+            var req = Interlocked.Exchange(ref _activeRequest, null);
+            if (req != null)
+            {
+                try
+                {
+                    req.Abort();
+                }
+                catch
+                {
+                    // Ignore abort races if request already completed.
+                }
+            }
+        }
+
+        public void ClearActiveRequest()
+        {
+            Interlocked.Exchange(ref _activeRequest, null);
+        }
 
         protected override WebRequest GetWebRequest(Uri address)
         {
@@ -37,6 +60,7 @@ namespace RudderStack.Request
             var timeoutMillis = Convert.ToInt32(Timeout.TotalMilliseconds);
             if (timeoutMillis > 0)
                 w.Timeout = timeoutMillis;
+            Interlocked.Exchange(ref _activeRequest, w);
             return w;
         }
     }
@@ -249,8 +273,13 @@ namespace RudderStack.Request
                         net35Client.Timeout = TimeSpan.FromMilliseconds(Math.Max(1.0, perAttemptTimeout));
                     }
 
+                    Timer abortTimer = null;
                     try
                     {
+                        if (net35Client != null)
+                        {
+                            abortTimer = new Timer(_ => net35Client.AbortActiveRequest(), null, attemptBudgetMillis, System.Threading.Timeout.Infinite);
+                        }
                         /*
                          Tls = 0xc0
                          Tls11 = 0x300
@@ -275,9 +304,16 @@ namespace RudderStack.Request
                         responseStr = "";
                         if (response != null && response.GetResponseStream() != null)
                         {
-                            using (var reader = new System.IO.StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                            try
                             {
-                                responseStr = reader.ReadToEnd();
+                                using (var reader = new System.IO.StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                                {
+                                    responseStr = reader.ReadToEnd();
+                                }
+                            }
+                            catch
+                            {
+                                // Preserve HTTP status if response body stream was aborted.
                             }
                         }
                         statusCode = (response != null) ? (int)response.StatusCode : 0;
@@ -323,8 +359,10 @@ namespace RudderStack.Request
                     }
                     finally
                     {
+                        abortTimer?.Dispose();
                         if (net35Client != null)
                         {
+                            net35Client.ClearActiveRequest();
                             net35Client.Timeout = previousTimeout;
                         }
                     }
@@ -341,21 +379,52 @@ namespace RudderStack.Request
 
                     HttpResponseMessage response = null;
                     responseStr = "";
+                    statusCode = 0;
                     statusText = string.Empty;
                     bool retry = false;
                     try
                     {
+                        using (var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content })
                         using (var attemptCts = new CancellationTokenSource(attemptBudgetMillis))
                         {
-                            response = await _httpClient.PostAsync(uri, content, attemptCts.Token).ConfigureAwait(false);
-                            if (response != null && response.Content != null)
+                            response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, attemptCts.Token).ConfigureAwait(false);
+                            if (response != null)
                             {
-                                using (attemptCts.Token.Register(() => response.Dispose()))
-                                {
-                                    responseStr = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                                }
+                                statusCode = (int)response.StatusCode;
+                                statusText = !string.IsNullOrEmpty(response.ReasonPhrase)
+                                    ? response.ReasonPhrase
+                                    : response.StatusCode.ToString();
                             }
                             lastException = null;
+
+                            if (response != null && statusCode >= 200 && statusCode < 300)
+                            {
+                                response.Dispose();
+                                watch.Stop();
+                                Succeed(batch, watch.ElapsedMilliseconds);
+                                succeeded = true;
+                                break;
+                            }
+
+                            if (response != null && response.Content != null)
+                            {
+                                try
+                                {
+                                    using (attemptCts.Token.Register(() => response.Dispose()))
+                                    {
+                                        responseStr = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                    }
+                                }
+                                catch (System.Exception bodyEx)
+                                {
+                                    // Preserve the already-received HTTP status code & text if reading the error body is interrupted.
+                                    lastException = bodyEx;
+                                }
+                                finally
+                                {
+                                    response.Dispose();
+                                }
+                            }
                         }
                     }
                     catch (TaskCanceledException e)
@@ -404,58 +473,41 @@ namespace RudderStack.Request
                     }
 
                     watch.Stop();
-                    statusCode = response != null ? (int)response.StatusCode : 0;
-                    if (response != null)
+                    if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || (statusCode == 0 && retry))
                     {
-                        statusText = !string.IsNullOrEmpty(response.ReasonPhrase)
-                            ? response.ReasonPhrase
-                            : response.StatusCode.ToString();
-                    }
-
-                    if (response != null && statusCode >= 200 && statusCode < 300)
-                    {
-                        Succeed(batch, watch.ElapsedMilliseconds);
-                        succeeded = true;
-                        break;
-                    }
-                    else
-                    {
-                        if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || retry)
+                        retryableFailure = true;
+                        var delay = _backo.AttemptTime();
+                        long remainingAfterAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
+                        if (remainingAfterAttempt <= 0 || delay >= remainingAfterAttempt)
                         {
-                            retryableFailure = true;
-                            var delay = _backo.AttemptTime();
-                            long remainingAfterAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
-                            if (remainingAfterAttempt <= 0 || delay >= remainingAfterAttempt)
+                            break;
+                        }
+                        await Task.Delay(delay).ConfigureAwait(false);
+                        if (statusCode == 429)
+                        {
+                            Logger.Info($"Too many request at the moment CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
                             {
-                                break;
-                            }
-                            await Task.Delay(delay).ConfigureAwait(false);
-                            if (statusCode == 429)
-                            {
-                                Logger.Info($"Too many request at the moment CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
-                                {
-                                    { "batch id", batch.MessageId },
-                                    { "statusCode", statusCode },
-                                    { "duration (ms)", watch.ElapsedMilliseconds }
-                                });
-                            }
-                            else
-                            {
-                                Logger.Info($"Internal RudderStack Server error CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
-                                {
-                                    { "batch id", batch.MessageId },
-                                    { "statusCode", statusCode },
-                                    { "duration (ms)", watch.ElapsedMilliseconds }
-                                });
-                            }
+                                { "batch id", batch.MessageId },
+                                { "statusCode", statusCode },
+                                { "duration (ms)", watch.ElapsedMilliseconds }
+                            });
                         }
                         else
                         {
-                            retryableFailure = false;
-                            //HTTP status codes smaller than 500 or greater than 600 except for 429 are either Client errors or a correct status
-                            //This means it should not retry
-                            break;
+                            Logger.Info($"Internal RudderStack Server error CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
+                            {
+                                { "batch id", batch.MessageId },
+                                { "statusCode", statusCode },
+                                { "duration (ms)", watch.ElapsedMilliseconds }
+                            });
                         }
+                    }
+                    else
+                    {
+                        retryableFailure = false;
+                        //HTTP status codes smaller than 500 or greater than 600 except for 429 are either Client errors or a correct status
+                        //This means it should not retry
+                        break;
                     }
 #endif
                 }
