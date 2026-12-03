@@ -35,6 +35,8 @@ namespace RudderStack.Test
         [TestCase("///")]
         [TestCase("testHost.com")]
         [TestCase("ftp://dataplane.test")]
+        [TestCase("https://dataplane.test/prefix?k=1")]
+        [TestCase("https://dataplane.test/prefix#section")]
         public void ConfigRequiresNonEmptyDataPlaneUrl(string invalidUrl)
         {
             var ex = Assert.Throws<ArgumentException>(() => new RudderConfig(invalidUrl));
@@ -48,6 +50,8 @@ namespace RudderStack.Test
         [TestCase("https:///")]
         [TestCase("testHost.com")]
         [TestCase("ftp://dataplane.test")]
+        [TestCase("https://dataplane.test/prefix?k=1")]
+        [TestCase("https://dataplane.test/prefix#section")]
         public void SetHostRejectsInvalidDataPlaneUrl(string invalidUrl)
         {
             var config = new RudderConfig("https://dataplane.test");

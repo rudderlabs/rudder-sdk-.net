@@ -93,9 +93,11 @@ namespace RudderStack
             if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri parsed)
                 || (!string.Equals(parsed.Scheme, "http", StringComparison.OrdinalIgnoreCase)
                     && !string.Equals(parsed.Scheme, "https", StringComparison.OrdinalIgnoreCase))
-                || string.IsNullOrEmpty(parsed.Host))
+                || string.IsNullOrEmpty(parsed.Host)
+                || !string.IsNullOrEmpty(parsed.Query)
+                || !string.IsNullOrEmpty(parsed.Fragment))
             {
-                throw new ArgumentException("Please supply a valid HTTP or HTTPS dataPlaneUrl with a host to initialize.", nameof(dataPlaneUrl));
+                throw new ArgumentException("Please supply a valid HTTP or HTTPS dataPlaneUrl without query parameters or fragments to initialize.", nameof(dataPlaneUrl));
             }
 
             var normalized = trimmed.TrimEnd('/');
