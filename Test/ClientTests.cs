@@ -31,7 +31,10 @@ namespace RudderStack.Test
         [TestCase("   ")]
         [TestCase("http://")]
         [TestCase("https://")]
+        [TestCase("https:///")]
         [TestCase("///")]
+        [TestCase("testHost.com")]
+        [TestCase("ftp://dataplane.test")]
         public void ConfigRequiresNonEmptyDataPlaneUrl(string invalidUrl)
         {
             var ex = Assert.Throws<ArgumentException>(() => new RudderConfig(invalidUrl));
@@ -42,11 +45,24 @@ namespace RudderStack.Test
         [TestCase("")]
         [TestCase("   ")]
         [TestCase("https://")]
+        [TestCase("https:///")]
+        [TestCase("testHost.com")]
+        [TestCase("ftp://dataplane.test")]
         public void SetHostRejectsInvalidDataPlaneUrl(string invalidUrl)
         {
             var config = new RudderConfig("https://dataplane.test");
             var ex = Assert.Throws<ArgumentException>(() => config.SetHost(invalidUrl));
             Assert.IsTrue(ex.Message.Contains("dataPlaneUrl"));
+        }
+
+        [TestCase("https://dataplane.test", "https://dataplane.test/v1/batch")]
+        [TestCase("https://dataplane.test/", "https://dataplane.test/v1/batch")]
+        [TestCase("http://localhost:8080/prefix/", "http://localhost:8080/prefix/v1/batch")]
+        public void ValidDataPlaneUrlProducesUsableBatchUri(string input, string expectedBatchUri)
+        {
+            var config = new RudderConfig(input);
+            var batchUri = new Uri(config.GetHost() + "/v1/batch");
+            Assert.AreEqual(expectedBatchUri, batchUri.ToString());
         }
 
         [Test()]

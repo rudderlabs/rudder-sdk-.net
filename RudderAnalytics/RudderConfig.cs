@@ -90,13 +90,21 @@ namespace RudderStack
             }
 
             var trimmed = dataPlaneUrl.Trim();
-            var lower = trimmed.ToLowerInvariant();
-            if (lower == "http://" || lower == "https://" || trimmed.TrimEnd('/').Length == 0)
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri parsed)
+                || (!string.Equals(parsed.Scheme, "http", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(parsed.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+                || string.IsNullOrEmpty(parsed.Host))
             {
-                throw new ArgumentException("Please supply a valid dataPlaneUrl with a host to initialize.", nameof(dataPlaneUrl));
+                throw new ArgumentException("Please supply a valid HTTP or HTTPS dataPlaneUrl with a host to initialize.", nameof(dataPlaneUrl));
             }
 
-            return trimmed;
+            var normalized = trimmed.TrimEnd('/');
+            if (!Uri.TryCreate(normalized + "/v1/batch", UriKind.Absolute, out _))
+            {
+                throw new ArgumentException("Please supply a valid HTTP or HTTPS dataPlaneUrl with a host to initialize.", nameof(dataPlaneUrl));
+            }
+
+            return normalized;
         }
 
         private static string GetDefaultUserAgent()

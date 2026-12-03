@@ -146,8 +146,8 @@ namespace RudderStack.Test
         [Test]
         public void GetHostProperty()
         {
-            _config.SetHost("testHost.com");
-            Assert.AreEqual("testHost.com", _config.GetHost());
+            _config.SetHost("https://testHost.com");
+            Assert.AreEqual("https://testHost.com", _config.GetHost());
         }
     }
 }
