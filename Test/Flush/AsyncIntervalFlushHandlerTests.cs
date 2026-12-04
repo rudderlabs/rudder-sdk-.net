@@ -348,7 +348,7 @@ namespace RudderStack.Test.Flush
             _handler = new AsyncIntervalFlushHandler(
                 new SimpleBatchFactory("TestKey"),
                 outcomeHandler.Object,
-                1,
+                2,
                 1,
                 60000,
                 1,
@@ -356,6 +356,7 @@ namespace RudderStack.Test.Flush
                 flushWaitTimeoutMillis: 40);
 
             await _handler.Process(new Track("u1", "e1", null, null));
+            var worker = _handler.PerformFlush();
             await started.Task;
 
             // Flush returns early after the short wait timeout while the worker holds the semaphore.
@@ -364,7 +365,7 @@ namespace RudderStack.Test.Flush
             // Dispose while the worker is still active, then let the worker finish cleanly.
             _handler.Dispose();
             release.TrySetResult(true);
-            await Task.Delay(100);
+            await worker;
         }
 
         [Test]

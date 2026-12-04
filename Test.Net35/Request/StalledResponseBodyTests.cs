@@ -23,17 +23,19 @@ namespace RudderStack.Test.Request
             private readonly string _statusLine;
             private readonly int _headerDelayMillis;
             private readonly bool _sendBody;
+            private readonly string _body;
             private readonly int _trickleIntervalMillis;
             private readonly ManualResetEvent _stop = new ManualResetEvent(false);
             private readonly List<TcpClient> _sockets = new List<TcpClient>();
             private int _requests;
 
             // trickleIntervalMillis > 0 sends the declared body one byte at a time at that interval.
-            public LoopbackServer(string statusLine, int headerDelayMillis, bool sendBody, int trickleIntervalMillis = 0)
+            public LoopbackServer(string statusLine, int headerDelayMillis, bool sendBody, int trickleIntervalMillis = 0, string body = "{\"ok\":true}")
             {
                 _statusLine = statusLine;
                 _headerDelayMillis = headerDelayMillis;
                 _sendBody = sendBody;
+                _body = body;
                 _trickleIntervalMillis = trickleIntervalMillis;
                 _listener = new TcpListener(IPAddress.Loopback, 0);
                 _listener.Start();
@@ -93,7 +95,7 @@ namespace RudderStack.Test.Request
                         _stop.WaitOne();
                         return;
                     }
-                    const string body = "{\"ok\":true}";
+                    var body = _body;
                     var head = Encoding.ASCII.GetBytes(_statusLine + "\r\nContent-Type: application/json\r\nContent-Length: " +
                         (_sendBody ? body.Length : 64) + "\r\nConnection: close\r\n\r\n");
                     stream.Write(head, 0, head.Length);
@@ -191,8 +193,26 @@ namespace RudderStack.Test.Request
                 Assert.Less(watch.ElapsedMilliseconds, 5000, "The 2 s request timeout must end the stalled body read.");
                 Assert.IsNotNull(captured);
                 Assert.AreEqual(401, captured.StatusCode);
+                Assert.IsEmpty(captured.Reason);
                 Assert.AreEqual(1, server.Requests, "A permanent 401 must not be retried.");
                 client.Dispose();
+            }
+        }
+
+        [Test]
+        public void ReadsAtMost64KiBOfAnErrorBody()
+        {
+            using (var server = new LoopbackServer("HTTP/1.1 401 Unauthorized", 0, true,
+                body: new string('x', 128 * 1024)))
+            using (var client = NewClient(server.Url))
+            {
+                APIException captured = null;
+                client.Failed += (action, ex) => captured = (APIException)ex;
+                client.Track("user", "large error");
+                client.Flush();
+                Assert.AreEqual(401, captured.StatusCode);
+                Assert.AreEqual(new string('x', 64 * 1024), captured.ServerMessage);
+                Assert.AreEqual(1, server.Requests);
             }
         }
 
