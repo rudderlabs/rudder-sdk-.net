@@ -53,7 +53,7 @@ RudderAnalytics.Initialize(
 );
 ```
 
-Subscribe to `RudderAnalytics.Client.Failed` to inspect the HTTP status and reason. When `APIException.IsFinal` is false, the SDK retains the event for retry. A queued `Flush()` waits up to 45 seconds for SDK work. Inline application handlers can extend the call. Keep the client open for background delivery. See the [migration guide](./MIGRATION.md) for retry limits and final outcomes.
+Subscribe to `RudderAnalytics.Client.Failed` to inspect the HTTP status and reason. When `APIException.IsFinal` is false, the SDK retains the event for retry. A queued `Flush()` waits up to 45 seconds for delivery. It queues retained-failure notifications before returning. Your `Failed` handler can run after the call returns. Keep the client open for background delivery. See the [migration guide](./MIGRATION.md) for retry limits and final outcomes.
 
 ## Gzipping requests
 
