@@ -420,7 +420,7 @@ namespace RudderStack
         #endregion
 
         /// <summary>
-        /// Blocks until all messages are flushed
+        /// Waits for queued delivery for up to 45 seconds. Pending retries continue while the client is open.
         /// </summary>
         void Flush();
     }

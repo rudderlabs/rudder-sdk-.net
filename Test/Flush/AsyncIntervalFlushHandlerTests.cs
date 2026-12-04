@@ -249,6 +249,168 @@ namespace RudderStack.Test.Flush
             _mockRequestHandler.Verify(r => r.MakeRequest(It.IsAny<Batch>()), times: Times.Exactly(1));
         }
 
+        [Test]
+        public async Task FlushRetainsRetryableBatchForBackgroundRecovery()
+        {
+            var outcomeHandler = new Mock<IOutcomeRequestHandler>();
+            var callCount = 0;
+            var deliveredBatches = new List<Batch>();
+            outcomeHandler
+                .Setup(r => r.MakeRequestWithOutcome(It.IsAny<Batch>(), It.IsAny<TimeSpan?>()))
+                .Returns((Batch b, TimeSpan? budget) =>
+                {
+                    callCount++;
+                    if (callCount == 1)
+                    {
+                        return Task.FromResult(BatchRequestOutcome.RetryableFailure);
+                    }
+                    deliveredBatches.Add(b);
+                    return Task.FromResult(BatchRequestOutcome.Succeeded);
+                });
+
+            _handler.Dispose();
+            _handler = new AsyncIntervalFlushHandler(
+                new SimpleBatchFactory("TestKey"),
+                outcomeHandler.Object,
+                100,
+                1,
+                100,
+                1);
+
+            var track = new Track("u1", "RecoverEvent", null, null);
+            await _handler.Process(track);
+
+            await _handler.FlushAsync();
+            Assert.AreEqual(1, callCount);
+            Assert.AreEqual(0, deliveredBatches.Count);
+
+            // Background timer should retry the retained batch and deliver it once healthy.
+            await Task.Delay(350);
+            Assert.GreaterOrEqual(callCount, 2);
+            Assert.AreEqual(1, deliveredBatches.Count);
+            Assert.AreEqual(track.MessageId, deliveredBatches[0].batch[0].MessageId);
+        }
+
+        [Test]
+        public async Task UnrelatedOversizedFailureDoesNotStopSuccessfulFlush()
+        {
+            var outcomeHandler = new Mock<IOutcomeRequestHandler>();
+            var sent = 0;
+            outcomeHandler
+                .Setup(r => r.MakeRequestWithOutcome(It.IsAny<Batch>(), It.IsAny<TimeSpan?>()))
+                .Returns(async (Batch b, TimeSpan? budget) =>
+                {
+                    sent++;
+                    if (sent == 1)
+                    {
+                        // Simulate another thread submitting an oversized action while batch 1 is in flight.
+                        await _handler.Process(new Track("u-big", GetEventName(33 * 1024), null, null));
+                    }
+                    return BatchRequestOutcome.Succeeded;
+                });
+
+            var oversizedReported = 0;
+            _handler.Dispose();
+            _handler = new AsyncIntervalFlushHandler(
+                new SimpleBatchFactory("TestKey"),
+                outcomeHandler.Object,
+                100,
+                1,
+                60000,
+                1,
+                (a, e) => oversizedReported++);
+
+            await _handler.Process(new Track("u1", "e1", null, null));
+            await _handler.Process(new Track("u2", "e2", null, null));
+
+            await _handler.FlushAsync();
+
+            Assert.AreEqual(1, oversizedReported);
+            Assert.AreEqual(2, sent);
+        }
+
+        [Test]
+        public async Task DisposeAfterTimedFlushWaitDoesNotThrowWhenActiveWorkerCompletes()
+        {
+            var started = new TaskCompletionSource<bool>();
+            var release = new TaskCompletionSource<bool>();
+            var outcomeHandler = new Mock<IOutcomeRequestHandler>();
+            outcomeHandler
+                .Setup(r => r.MakeRequestWithOutcome(It.IsAny<Batch>(), It.IsAny<TimeSpan?>()))
+                .Returns(async (Batch b, TimeSpan? budget) =>
+                {
+                    started.TrySetResult(true);
+                    await release.Task;
+                    return BatchRequestOutcome.Succeeded;
+                });
+
+            _handler.Dispose();
+            _handler = new AsyncIntervalFlushHandler(
+                new SimpleBatchFactory("TestKey"),
+                outcomeHandler.Object,
+                2,
+                1,
+                60000,
+                1,
+                null,
+                flushWaitTimeoutMillis: 40);
+
+            await _handler.Process(new Track("u1", "e1", null, null));
+            var worker = _handler.PerformFlush();
+            await started.Task;
+
+            // Flush returns early after the short wait timeout while the worker holds the semaphore.
+            await _handler.FlushAsync();
+
+            // Dispose while the worker is still active, then let the worker finish cleanly.
+            _handler.Dispose();
+            release.TrySetResult(true);
+            await worker;
+        }
+
+        [Test]
+        public async Task RepeatedlyFailingRetainedBatchDoesNotStarveFreshBatches()
+        {
+            var outcomeHandler = new Mock<IOutcomeRequestHandler>();
+            var deliveredEventNames = new List<string>();
+            outcomeHandler
+                .Setup(r => r.MakeRequestWithOutcome(It.IsAny<Batch>(), It.IsAny<TimeSpan?>()))
+                .Returns((Batch b, TimeSpan? budget) =>
+                {
+                    var track = b.batch[0] as Track;
+                    if (track != null && track.EventName == "FailingA")
+                    {
+                        return Task.FromResult(BatchRequestOutcome.RetryableFailure);
+                    }
+                    if (track != null)
+                    {
+                        deliveredEventNames.Add(track.EventName);
+                    }
+                    return Task.FromResult(BatchRequestOutcome.Succeeded);
+                });
+
+            _handler.Dispose();
+            _handler = new AsyncIntervalFlushHandler(
+                new SimpleBatchFactory("TestKey"),
+                outcomeHandler.Object,
+                100,
+                1,
+                80,
+                1);
+
+            await _handler.Process(new Track("u1", "FailingA", null, null));
+            await _handler.Process(new Track("u2", "FreshB", null, null));
+            await _handler.Process(new Track("u3", "FreshC", null, null));
+
+            // First flush attempts FailingA and retains it; subsequent background timer tick
+            // retries FailingA and still delivers FreshB and FreshC instead of starving them.
+            await _handler.FlushAsync();
+            await Task.Delay(300);
+
+            CollectionAssert.Contains(deliveredEventNames, "FreshB");
+            CollectionAssert.Contains(deliveredEventNames, "FreshC");
+        }
+
         private string GetEventName(int size)
         {
             return string.Join("", Enumerable.Range(0, size).Select(_ => "a"));
