@@ -40,7 +40,7 @@ namespace RudderStack.Test
         [Test()]
         public void SynchronousFlushTestNet45()
         {
-            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig().SetAsync(false), _mockRequestHandler.Object);
+            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test").SetAsync(false), _mockRequestHandler.Object);
             RudderAnalytics.Initialize(client);
             RudderAnalytics.Client.Succeeded += Client_Succeeded;
             RudderAnalytics.Client.Failed += Client_Failed;
@@ -57,7 +57,7 @@ namespace RudderStack.Test
         [Test()]
         public void AsynchronousFlushTestNet45()
         {
-            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig().SetAsync(true), _mockRequestHandler.Object);
+            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test").SetAsync(true), _mockRequestHandler.Object);
             RudderAnalytics.Initialize(client);
 
             RudderAnalytics.Client.Succeeded += Client_Succeeded;
@@ -77,7 +77,7 @@ namespace RudderStack.Test
         [Test()]
         public void PerformanceTestNet45()
         {
-            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig(), _mockRequestHandler.Object);
+            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test"), _mockRequestHandler.Object);
             RudderAnalytics.Initialize(client);
 
             RudderAnalytics.Client.Succeeded += Client_Succeeded;

@@ -40,7 +40,7 @@ namespace RudderStack.Test.Request
             .ReturnsAsync(() => _httpBehavior())
             .Verifiable();
 
-            _client = new RudderClient("foo");
+            _client = new RudderClient("foo", "https://dataplane.test");
             _handler = new BlockingRequestHandler(_client, new TimeSpan(0, 0, 10), new HttpClient(_mockHttpMessageHandler.Object), new Backo(max: 500, jitter: 0));
         }
 

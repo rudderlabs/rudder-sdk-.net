@@ -16,7 +16,7 @@ namespace RudderStack.Test
         [TestInitialize]
         public void Init()
         {
-            client = new RudderClient("foo");
+            client = new RudderClient("foo", "https://dataplane.test");
         }
 
         [TestMethod]

@@ -11,7 +11,7 @@ namespace RudderStack.Test
         [SetUp]
         public void Init()
         {
-            _config = new RudderConfig();
+            _config = new RudderConfig("https://dataplane.test");
         }
 
         [Test]
@@ -146,8 +146,8 @@ namespace RudderStack.Test
         [Test]
         public void GetHostProperty()
         {
-            _config.SetHost("testHost.com");
-            Assert.AreEqual("testHost.com", _config.GetHost());
+            _config.SetHost("https://testHost.com");
+            Assert.AreEqual("https://testHost.com", _config.GetHost());
         }
     }
 }

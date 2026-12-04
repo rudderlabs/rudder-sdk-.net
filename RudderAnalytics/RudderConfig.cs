@@ -39,9 +39,9 @@ namespace RudderStack
         internal int Threads { get; set; }
 
         /// <summary>
-        ///
+        /// Initializes a new <see cref="RudderConfig"/> with the required data plane URL.
         /// </summary>
-        /// <param name="dataPlaneUrl">Endpoint for tracking api for Proxy Service</param>
+        /// <param name="dataPlaneUrl">Required data plane URL endpoint.</param>
         /// <param name="proxy"></param>
         /// <param name="timeout"></param>
         /// <param name="maxQueueSize">Queue size</param>
@@ -54,7 +54,7 @@ namespace RudderStack
         /// <param name="userAgent">Sets User Agent Header</param>
         /// <param name="maxRetryTime">Max Amount of time to retry request when server timeout occurs</param>
         public RudderConfig(
-            string dataPlaneUrl = "https://hosted.rudderlabs.com",
+            string dataPlaneUrl,
             string proxy = null,
             TimeSpan? timeout = null,
             int maxQueueSize = 10000,
@@ -68,7 +68,7 @@ namespace RudderStack
             TimeSpan? maxRetryTime = null
             )
         {
-            this.DataPlaneUrl = dataPlaneUrl;
+            this.DataPlaneUrl = ValidateDataPlaneUrl(dataPlaneUrl);
             this.Proxy = proxy ?? "";
             this.Timeout = timeout ?? TimeSpan.FromSeconds(5);
             this.MaxQueueSize = maxQueueSize;
@@ -82,6 +82,33 @@ namespace RudderStack
             this.MaxRetryTime = maxRetryTime;
         }
 
+        internal static string ValidateDataPlaneUrl(string dataPlaneUrl)
+        {
+            if (string.IsNullOrEmpty(dataPlaneUrl) || dataPlaneUrl.Trim().Length == 0)
+            {
+                throw new ArgumentException("Please supply a valid dataPlaneUrl to initialize.", nameof(dataPlaneUrl));
+            }
+
+            var trimmed = dataPlaneUrl.Trim();
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri parsed)
+                || (!string.Equals(parsed.Scheme, "http", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(parsed.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+                || string.IsNullOrEmpty(parsed.Host)
+                || !string.IsNullOrEmpty(parsed.Query)
+                || !string.IsNullOrEmpty(parsed.Fragment))
+            {
+                throw new ArgumentException("Please supply a valid HTTP or HTTPS dataPlaneUrl without query parameters or fragments to initialize.", nameof(dataPlaneUrl));
+            }
+
+            var normalized = trimmed.TrimEnd('/');
+            if (!Uri.TryCreate(normalized + "/v1/batch", UriKind.Absolute, out _))
+            {
+                throw new ArgumentException("Please supply a valid HTTP or HTTPS dataPlaneUrl with a host to initialize.", nameof(dataPlaneUrl));
+            }
+
+            return normalized;
+        }
+
         private static string GetDefaultUserAgent()
         {
             var lib = new RudderContext()["library"] as Dict;
@@ -90,20 +117,19 @@ namespace RudderStack
 
 
         /// <summary>
-        /// Set the API host server address, instead of default server "https://hosted.rudderlabs.com"
+        /// Sets the API data plane URL.
         /// </summary>
-        /// <param name="host">Host server url</param>
+        /// <param name="host">Data plane URL</param>
         /// <returns></returns>
         public RudderConfig SetHost(string host)
         {
-            this.DataPlaneUrl = host;
+            this.DataPlaneUrl = ValidateDataPlaneUrl(host);
             return this;
         }
 
         /// <summary>
-        /// Gets the API host server address. Default server is "https://hosted.rudderlabs.com"
+        /// Gets the configured API data plane URL.
         /// </summary>
-        /// <param name="host">Host server url</param>
         /// <returns></returns>
         public string GetHost()
         {

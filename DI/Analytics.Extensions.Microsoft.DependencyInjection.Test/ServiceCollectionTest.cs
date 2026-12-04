@@ -15,7 +15,7 @@ namespace Analytics.Extensions.Microsoft.DependencyInjection.Test
         public void Test1()
         {
             var services = new ServiceCollection();
-            services.AddAnalytics("writeKey");
+            services.AddAnalytics("writeKey", "https://dataplane.test");
             var sp = services.BuildServiceProvider();
 
             IRudderAnalyticsClient actual;

@@ -28,7 +28,7 @@ namespace RudderStack.Test.Request
             _mockHttpClient.Setup(x => x.UploadData(It.IsAny<Uri>(), "POST", It.IsAny<byte[]>())).Returns(new byte[] { });
             _mockHttpClient.Setup(x => x.Headers).Returns(() => _mockHeaders.Object);
 
-            _client = new RudderClient("foo");
+            _client = new RudderClient("foo", "https://dataplane.test");
             _handler = new BlockingRequestHandler(_client, new TimeSpan(0, 0, 10), _mockHttpClient.Object, new Backo(max: 500, jitter: 0));
         }
 
