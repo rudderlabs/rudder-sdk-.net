@@ -68,7 +68,6 @@
     <Compile Include="Flush\AsyncIntervalFlushHandlerTests.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="Properties/AssemblyInfo.cs" />
-    <Compile Include="RequestHandlerTest.cs" />
     <Compile Include="Request\BlockingRequestHandlerTests.cs" />
     <Compile Include="Request\StalledResponseBodyTests.cs" />
     <Compile Include="Stats\StatisticsTests.cs" />
