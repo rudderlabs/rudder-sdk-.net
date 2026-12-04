@@ -126,7 +126,7 @@ namespace RudderStack.Test.Request
             //Arrange
             MultipleHttpResponseBehavior(
                 HttpStatusCode.InternalServerError,
-                HttpStatusCode.NotImplemented,
+                HttpStatusCode.RequestTimeout,
                 (HttpStatusCode)429,
                 new byte[] { });
 
