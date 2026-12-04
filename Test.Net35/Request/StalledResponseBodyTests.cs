@@ -23,13 +23,18 @@ namespace RudderStack.Test.Request
             private readonly string _statusLine;
             private readonly int _headerDelayMillis;
             private readonly bool _sendBody;
+            private readonly int _trickleIntervalMillis;
+            private readonly ManualResetEvent _stop = new ManualResetEvent(false);
+            private readonly List<TcpClient> _sockets = new List<TcpClient>();
             private int _requests;
 
-            public LoopbackServer(string statusLine, int headerDelayMillis, bool sendBody)
+            // trickleIntervalMillis > 0 sends the declared body one byte at a time at that interval.
+            public LoopbackServer(string statusLine, int headerDelayMillis, bool sendBody, int trickleIntervalMillis = 0)
             {
                 _statusLine = statusLine;
                 _headerDelayMillis = headerDelayMillis;
                 _sendBody = sendBody;
+                _trickleIntervalMillis = trickleIntervalMillis;
                 _listener = new TcpListener(IPAddress.Loopback, 0);
                 _listener.Start();
                 new Thread(AcceptLoop) { IsBackground = true }.Start();
@@ -58,6 +63,10 @@ namespace RudderStack.Test.Request
                     {
                         return;
                     }
+                    lock (_sockets)
+                    {
+                        _sockets.Add(socket);
+                    }
                     new Thread(() => Serve(socket)) { IsBackground = true }.Start();
                 }
             }
@@ -79,11 +88,11 @@ namespace RudderStack.Test.Request
                         received.Append(Encoding.ASCII.GetString(buffer, 0, read));
                     }
                     Interlocked.Increment(ref _requests);
-                    if (_statusLine == null)
+                    if (_statusLine == null || _stop.WaitOne(_headerDelayMillis))
                     {
-                        Thread.Sleep(Timeout.Infinite);
+                        _stop.WaitOne();
+                        return;
                     }
-                    Thread.Sleep(_headerDelayMillis);
                     const string body = "{\"ok\":true}";
                     var head = Encoding.ASCII.GetBytes(_statusLine + "\r\nContent-Type: application/json\r\nContent-Length: " +
                         (_sendBody ? body.Length : 64) + "\r\nConnection: close\r\n\r\n");
@@ -94,20 +103,45 @@ namespace RudderStack.Test.Request
                         var bytes = Encoding.ASCII.GetBytes(body);
                         stream.Write(bytes, 0, bytes.Length);
                         stream.Flush();
-                        socket.Close();
                         return;
                     }
-                    Thread.Sleep(Timeout.Infinite);
+                    if (_trickleIntervalMillis > 0)
+                    {
+                        for (var i = 0; i < 64; i++)
+                        {
+                            if (_stop.WaitOne(_trickleIntervalMillis))
+                            {
+                                return;
+                            }
+                            stream.WriteByte((byte)'x');
+                            stream.Flush();
+                        }
+                        return;
+                    }
+                    _stop.WaitOne();
                 }
                 catch
                 {
                     // Client aborted the connection.
                 }
+                finally
+                {
+                    socket.Close();
+                }
             }
 
             public void Dispose()
             {
+                _stop.Set();
                 _listener.Stop();
+                lock (_sockets)
+                {
+                    foreach (var socket in _sockets)
+                    {
+                        socket.Close();
+                    }
+                    _sockets.Clear();
+                }
             }
         }
 
@@ -138,10 +172,9 @@ namespace RudderStack.Test.Request
             }
         }
 
-        // Mono's HttpWebRequest reads the whole 4xx body before it reports the status, so a stalled
-        // error body can only end as a timeout there. .NET Framework reports the status first.
+        // Mono reads the whole error body before it reports the status, unless the SDK turns that off
+        // (see HttpClient.DisableMonoErrorBodyBuffering). .NET Framework reports the status first.
         [Test]
-        [Platform(Exclude = "Mono")]
         public void StalledUnauthorizedBodyStaysPermanent()
         {
             using (var server = new LoopbackServer("HTTP/1.1 401 Unauthorized", 0, false))
@@ -155,7 +188,7 @@ namespace RudderStack.Test.Request
                 client.Flush();
                 watch.Stop();
 
-                Assert.Less(watch.ElapsedMilliseconds, 15000);
+                Assert.Less(watch.ElapsedMilliseconds, 5000, "The 2 s request timeout must end the stalled body read.");
                 Assert.IsNotNull(captured);
                 Assert.AreEqual(401, captured.StatusCode);
                 Assert.AreEqual(1, server.Requests, "A permanent 401 must not be retried.");
@@ -198,6 +231,46 @@ namespace RudderStack.Test.Request
                     Assert.AreEqual(BatchRequestOutcome.RetryableFailure, outcomes[i]);
                     Assert.Less(elapsed[i], 5000, "Attempt " + i + " must end at its own cycle deadline.");
                 }
+                client.Dispose();
+            }
+        }
+
+        [Test]
+        public void TricklingErrorBodyIsBoundedByRequestTimeout()
+        {
+            // One body byte every 180 ms resets ReadWriteTimeout on each read. The 1 s request timeout must still end the attempt.
+            using (var server = new LoopbackServer("HTTP/1.1 401 Unauthorized", 0, false, 180))
+            {
+                var client = new RudderClient("key", new RudderConfig(server.Url).SetTimeout(TimeSpan.FromSeconds(1)));
+                APIException captured = null;
+                client.Failed += (action, ex) => captured = ex as APIException;
+
+                client.Track("user-1", "TricklingBody");
+                var watch = Stopwatch.StartNew();
+                client.Flush();
+                watch.Stop();
+
+                Assert.Less(watch.ElapsedMilliseconds, 3000, "The attempt must end at the request timeout.");
+                Assert.IsNotNull(captured);
+                Assert.AreEqual(401, captured.StatusCode);
+                Assert.AreEqual(1, server.Requests);
+                client.Dispose();
+            }
+        }
+
+        [Test]
+        public void FirstAttemptRunsWhenBackoffMaxIsZero()
+        {
+            using (var server = new LoopbackServer("HTTP/1.1 200 OK", 0, true))
+            {
+                var client = new RudderClient("key", new RudderConfig(server.Url));
+                var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(2), (IHttpClient)null, new Backo(max: 0, jitter: 0));
+                var batch = new Batch("key", new List<BaseAction> { new Track("user-1", "FirstAttempt", null, null) });
+
+                var outcome = handler.MakeRequestWithOutcome(batch, null).GetAwaiter().GetResult();
+
+                Assert.AreEqual(BatchRequestOutcome.Succeeded, outcome);
+                Assert.AreEqual(1, server.Requests);
                 client.Dispose();
             }
         }

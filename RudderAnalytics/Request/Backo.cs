@@ -53,6 +53,14 @@ namespace RudderStack.Request
             return (int)waitingTime + jitter;
         }
 
+        /// <summary>
+        /// Returns a new instance with the same settings and its own attempt counter.
+        /// </summary>
+        internal Backo Copy()
+        {
+            return new Backo(_min, _max, _factor, _jitter);
+        }
+
         public void Reset()
         {
 
