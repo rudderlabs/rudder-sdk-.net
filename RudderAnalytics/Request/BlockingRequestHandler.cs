@@ -16,6 +16,9 @@ using RudderStack.Model;
 using RudderStack.Stats;
 using System.IO;
 using System.IO.Compression;
+#if NET35
+using System.Reflection;
+#endif
 
 namespace RudderStack.Request
 {
@@ -97,8 +100,53 @@ namespace RudderStack.Request
                     httpRequest.ReadWriteTimeout = timeoutMillis;
                 }
             }
+            DisableMonoErrorBodyBuffering(w as HttpWebRequest);
             Interlocked.Exchange(ref _activeRequest, w);
             return w;
+        }
+
+        /// <summary>
+        /// Mono's internal <c>HttpWebRequest.ThrowOnError</c>. When it is true (the default), Mono reads the whole
+        /// error body before it reports a 4xx or 5xx status, so a stalled error body hides the status.
+        /// Null on other runtimes.
+        /// </summary>
+        private static readonly PropertyInfo MonoThrowOnError = FindMonoThrowOnError();
+
+        private static PropertyInfo FindMonoThrowOnError()
+        {
+            if (Type.GetType("Mono.Runtime") == null)
+            {
+                return null;
+            }
+            try
+            {
+                var property = typeof(HttpWebRequest).GetProperty("ThrowOnError", BindingFlags.Instance | BindingFlags.NonPublic);
+                return property != null && property.PropertyType == typeof(bool) && property.CanWrite ? property : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// On Mono, makes the request return an error response as soon as its headers arrive, like .NET Framework
+        /// reports the status. The handler then classifies the captured status. Other runtimes are not changed.
+        /// </summary>
+        private static void DisableMonoErrorBodyBuffering(HttpWebRequest request)
+        {
+            if (request == null || MonoThrowOnError == null)
+            {
+                return;
+            }
+            try
+            {
+                MonoThrowOnError.SetValue(request, false, null);
+            }
+            catch
+            {
+                // Keep Mono's default behaviour.
+            }
         }
 
         protected override WebResponse GetWebResponse(WebRequest request)
@@ -269,7 +317,8 @@ namespace RudderStack.Request
         public async Task<BatchRequestOutcome> MakeRequestWithOutcome(Batch batch, TimeSpan? deadlineBudget)
         {
             Stopwatch watch = new Stopwatch();
-            _backo.Reset();
+            // Each batch gets its own retry counter. Concurrent flush workers share this handler.
+            Backo backo = _backo.Copy();
             try
             {
                 Uri uri = new Uri(_client.Config.DataPlaneUrl + "/v1/batch");
@@ -342,7 +391,8 @@ namespace RudderStack.Request
                 Stopwatch cycleWatch = Stopwatch.StartNew();
                 int attemptsMade = 0;
 
-                while (!_backo.HasReachedMax)
+                // The first attempt always runs, whatever the backoff settings.
+                while (attemptsMade == 0 || !backo.HasReachedMax)
                 {
                     long remainingBeforeAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
                     if (attemptsMade > 0 && remainingBeforeAttempt <= 0)
@@ -350,7 +400,10 @@ namespace RudderStack.Request
                         break;
                     }
                     attemptsMade++;
-                    int attemptBudgetMillis = (int)Math.Max(1L, Math.Min(int.MaxValue, remainingBeforeAttempt));
+                    // One deadline for the whole attempt: headers, body read and abort timer. It is the request
+                    // timeout, or the remaining cycle budget when that is shorter.
+                    long attemptStartMillis = cycleWatch.ElapsedMilliseconds;
+                    int attemptLimitMillis = AttemptLimitMillis(remainingBeforeAttempt);
 #if NET35
                     watch.Start();
                     // Each attempt owns its client, request and abort timer, so a concurrent flush on another
@@ -361,19 +414,19 @@ namespace RudderStack.Request
                     TimeSpan previousTimeout = net35Client != null ? net35Client.Timeout : Timeout;
                     if (net35Client != null)
                     {
-                        var perAttemptTimeout = Timeout.TotalMilliseconds > 0
-                            ? Math.Min(Timeout.TotalMilliseconds, attemptBudgetMillis)
-                            : attemptBudgetMillis;
-                        net35Client.Timeout = TimeSpan.FromMilliseconds(Math.Max(1.0, perAttemptTimeout));
+                        net35Client.Timeout = TimeSpan.FromMilliseconds(attemptLimitMillis);
                         net35Client.ResetCapturedResponse();
                     }
 
                     Timer abortTimer = null;
+                    string completedErrorBody = null;
                     try
                     {
                         if (net35Client != null)
                         {
-                            abortTimer = new Timer(_ => net35Client.AbortActiveRequest(), null, attemptBudgetMillis, System.Threading.Timeout.Infinite);
+                            // ReadWriteTimeout bounds each read, so a body that trickles in can outlast it. This timer
+                            // ends the attempt at its deadline.
+                            abortTimer = new Timer(_ => net35Client.AbortActiveRequest(), null, attemptLimitMillis, System.Threading.Timeout.Infinite);
                         }
                         /*
                          Tls = 0xc0
@@ -383,7 +436,20 @@ namespace RudderStack.Request
                           manually using the below statement.
                         */
                         ServicePointManager.SecurityProtocol = (SecurityProtocolType)(0xc0 | 0x300 | 0xc00);
-                        var response = Encoding.UTF8.GetString(attemptClient.UploadData(uri, "POST", requestData));
+                        var responseBytes = attemptClient.UploadData(uri, "POST", requestData);
+                        int completedStatusCode;
+                        string completedStatusText;
+                        if (net35Client != null
+                            && net35Client.TryGetCapturedResponse(out completedStatusCode, out completedStatusText)
+                            && (completedStatusCode < 200 || completedStatusCode >= 300))
+                        {
+                            // On Mono an error status does not throw (see HttpClient.DisableMonoErrorBodyBuffering).
+                            // Classify it like the WebException that other runtimes raise.
+                            completedErrorBody = Encoding.UTF8.GetString(responseBytes);
+                            throw new WebException(
+                                "The remote server returned an error: (" + completedStatusCode + ") " + completedStatusText + ".",
+                                WebExceptionStatus.ProtocolError);
+                        }
                         watch.Stop();
                         Succeed(batch, watch.ElapsedMilliseconds);
                         statusCode = 200;
@@ -396,7 +462,7 @@ namespace RudderStack.Request
                         lastException = ex;
 
                         var response = ex.Response as HttpWebResponse;
-                        responseStr = "";
+                        responseStr = completedErrorBody ?? "";
 
                         // Classify from the status that arrived with the headers. WebClient may abort the request
                         // or lose ex.Response when the body read fails, which would otherwise look like status 0.
@@ -455,7 +521,7 @@ namespace RudderStack.Request
                         if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || statusCode == 0)
                         {
                             retryableFailure = true;
-                            var delay = _backo.AttemptTime();
+                            var delay = backo.AttemptTime();
                             long remainingAfterAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
                             if (remainingAfterAttempt <= 0 || delay >= remainingAfterAttempt)
                             {
@@ -464,7 +530,7 @@ namespace RudderStack.Request
                             Thread.Sleep(delay);
                             if (statusCode == 429)
                             {
-                                Logger.Info($"Too many request at the moment CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
+                                Logger.Info($"Too many request at the moment CurrentAttempt:{backo.CurrentAttempt} Retrying to send request", new Dict
                                 {
                                     { "batch id", batch.MessageId },
                                     { "statusCode", statusCode },
@@ -473,7 +539,7 @@ namespace RudderStack.Request
                             }
                             else
                             {
-                                Logger.Info($"Internal RudderStack Server error CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
+                                Logger.Info($"Internal RudderStack Server error CurrentAttempt:{backo.CurrentAttempt} Retrying to send request", new Dict
                                 {
                                     { "batch id", batch.MessageId },
                                     { "statusCode", statusCode },
@@ -523,7 +589,7 @@ namespace RudderStack.Request
                     try
                     {
                         using (var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content })
-                        using (var attemptCts = new CancellationTokenSource(attemptBudgetMillis))
+                        using (var attemptCts = new CancellationTokenSource(attemptLimitMillis))
                         {
                             response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, attemptCts.Token).ConfigureAwait(false);
                             if (response != null)
@@ -548,9 +614,9 @@ namespace RudderStack.Request
                             {
                                 try
                                 {
-                                    // Bound the error-body read by both the request timeout and the remaining cycle budget.
+                                    // The error-body read gets only what is left of this attempt's deadline.
                                     // Disposing the response does not always end a pending read promptly, so race it with a timer.
-                                    long bodyBudgetMillis = BodyReadBudgetMillis(maxCycleMillis - cycleWatch.ElapsedMilliseconds);
+                                    long bodyBudgetMillis = Math.Max(1L, attemptLimitMillis - (cycleWatch.ElapsedMilliseconds - attemptStartMillis));
                                     var readTask = response.Content.ReadAsStringAsync();
                                     using (var bodyTimerCts = new CancellationTokenSource())
                                     {
@@ -629,7 +695,7 @@ namespace RudderStack.Request
                     if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || (statusCode == 0 && retry))
                     {
                         retryableFailure = true;
-                        var delay = _backo.AttemptTime();
+                        var delay = backo.AttemptTime();
                         long remainingAfterAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
                         if (remainingAfterAttempt <= 0 || delay >= remainingAfterAttempt)
                         {
@@ -638,7 +704,7 @@ namespace RudderStack.Request
                         await Task.Delay(delay).ConfigureAwait(false);
                         if (statusCode == 429)
                         {
-                            Logger.Info($"Too many request at the moment CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
+                            Logger.Info($"Too many request at the moment CurrentAttempt:{backo.CurrentAttempt} Retrying to send request", new Dict
                             {
                                 { "batch id", batch.MessageId },
                                 { "statusCode", statusCode },
@@ -647,7 +713,7 @@ namespace RudderStack.Request
                         }
                         else
                         {
-                            Logger.Info($"Internal RudderStack Server error CurrentAttempt:{_backo.CurrentAttempt} Retrying to send request", new Dict
+                            Logger.Info($"Internal RudderStack Server error CurrentAttempt:{backo.CurrentAttempt} Retrying to send request", new Dict
                             {
                                 { "batch id", batch.MessageId },
                                 { "statusCode", statusCode },
@@ -710,21 +776,25 @@ namespace RudderStack.Request
             return attemptClient;
         }
 #else
-        private long BodyReadBudgetMillis(long remainingCycleMillis)
-        {
-            long budget = remainingCycleMillis;
-            if (Timeout > TimeSpan.Zero && Timeout != System.Threading.Timeout.InfiniteTimeSpan)
-            {
-                budget = Math.Min(budget, (long)Timeout.TotalMilliseconds);
-            }
-            return Math.Max(1L, Math.Min(int.MaxValue, budget));
-        }
-
         private static void ObserveFault(Task task)
         {
             task.ContinueWith(t => { var ignored = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
         }
 #endif
+
+        /// <summary>
+        /// The time limit of one attempt: the request timeout, or the remaining cycle budget when that is shorter.
+        /// </summary>
+        private int AttemptLimitMillis(long remainingCycleMillis)
+        {
+            long limit = remainingCycleMillis;
+            // An infinite timeout is -1 ms, so it does not pass this check.
+            if (Timeout > TimeSpan.Zero)
+            {
+                limit = Math.Min(limit, (long)Timeout.TotalMilliseconds);
+            }
+            return (int)Math.Max(1L, Math.Min(int.MaxValue, limit));
+        }
 
         private void Fail(Batch batch, System.Exception e, long duration)
         {
