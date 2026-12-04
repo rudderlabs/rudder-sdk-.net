@@ -216,7 +216,7 @@ namespace RudderStack.Test.Request
 
                 var outcome = handler.MakeRequestWithOutcome(batch, null).GetAwaiter().GetResult();
 
-                Assert.AreEqual(BatchRequestOutcome.RetryableFailure, outcome);
+                Assert.AreEqual(BatchRequestOutcome.PermanentFailure, outcome);
                 Assert.Greater(server.Requests, 1);
                 // A concurrent batch reads the configured instance. One batch's retries must not use it up.
                 Assert.AreEqual(0, configured.CurrentAttempt);

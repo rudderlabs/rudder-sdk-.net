@@ -52,7 +52,7 @@ namespace RudderStack
         /// <param name="gzip">Compress data w/ gzip before dispatch</param>
         /// <param name="send">Send data to RudderStack</param>
         /// <param name="userAgent">Sets User Agent Header</param>
-        /// <param name="maxRetryTime">Max Amount of time to retry request when server timeout occurs</param>
+        /// <param name="maxRetryTime">Maximum queued retry lifetime, or the backoff limit for direct sends.</param>
         public RudderConfig(
             string dataPlaneUrl,
             string proxy = null,
@@ -177,9 +177,9 @@ namespace RudderStack
         }
 
         /// <summary>
-        /// Sets the maximum amount of retry time for request to flush to the server when Timeout or error occurs.
+        /// Sets the elapsed retry budget for queued batches. In direct mode, sets the backoff limit.
         /// </summary>
-        /// <param name="timeout"></param>
+        /// <param name="maxRetryTime">Retry time. Foreground queue waits are limited to 45 seconds.</param>
         /// <returns></returns>
         public RudderConfig SetMaxRetryTime(TimeSpan maxRetryTime)
         {
@@ -188,7 +188,7 @@ namespace RudderStack
         }
 
         /// <summary>
-        /// Gets the maximum amount of retry time for request to flush to the server when Timeout or error occurs.
+        /// Gets the configured retry time for the selected delivery mode.
         /// </summary>
         /// <returns></returns>
         public TimeSpan? GetMaxRetryTime()

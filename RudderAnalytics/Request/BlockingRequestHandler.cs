@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Net;
 #if NET35
 #else
@@ -36,18 +37,43 @@ namespace RudderStack.Request
         private readonly object _responseLock = new object();
         private int _responseStatusCode;
         private string _responseStatusText;
+        internal string RetryAfter { get; private set; }
 
         public TimeSpan Timeout { get; set; }
 
         /// <summary>
-        /// Forgets the status captured by an earlier request on this client.
+        /// Sends the request and reads only the diagnostic prefix of an error response.
         /// </summary>
+        byte[] IHttpClient.UploadData(Uri address, string method, byte[] data)
+        {
+            var request = GetWebRequest(address);
+            request.Method = method;
+            request.ContentLength = data.Length;
+            using (var upload = request.GetRequestStream())
+            {
+                upload.Write(data, 0, data.Length);
+            }
+            using (var response = (HttpWebResponse)GetWebResponse(request))
+            {
+                if ((int)response.StatusCode >= 200 && (int)response.StatusCode < 300)
+                {
+                    return new byte[0];
+                }
+
+                using (var stream = response.GetResponseStream())
+                {
+                    return BlockingRequestHandler.ReadDiagnosticPrefix(stream);
+                }
+            }
+        }
+
         public void ResetCapturedResponse()
         {
             lock (_responseLock)
             {
                 _responseStatusCode = 0;
                 _responseStatusText = null;
+                RetryAfter = null;
             }
         }
 
@@ -179,6 +205,7 @@ namespace RudderStack.Request
                 lock (_responseLock)
                 {
                     _responseStatusCode = statusCode;
+                    RetryAfter = httpResponse.Headers["Retry-After"];
                     _responseStatusText = string.IsNullOrEmpty(statusText) ? httpResponse.StatusCode.ToString() : statusText;
                 }
             }
@@ -231,7 +258,60 @@ namespace RudderStack.Request
         /// </summary>
         private readonly RudderClient _client;
 
+        private const int MaxAttempts = 10;
+        internal const int DiagnosticByteLimit = 64 * 1024;
         private readonly Backo _backo;
+        private readonly Dictionary<Batch, RetryState> _pending = new Dictionary<Batch, RetryState>();
+
+        private sealed class RetryState
+        {
+            internal readonly Stopwatch Age = new Stopwatch();
+            internal readonly Backo Backoff;
+            internal readonly long LifetimeMillis;
+            internal int Attempts;
+            internal long NextAttemptMillis;
+            internal AttemptResult LastFailure;
+
+            internal RetryState(Backo backoff, long lifetimeMillis)
+            {
+                Backoff = backoff;
+                LifetimeMillis = lifetimeMillis;
+            }
+
+            internal APIException Describe(DeliveryFailureKind kind)
+            {
+                var failure = LastFailure;
+                string detail = failure.Status == 0 ? failure.Error?.Message : failure.Body;
+                return new APIException(failure.Status, failure.Text, detail, failure.Error,
+                    kind, Attempts, Age.Elapsed, failure.RetryReason);
+            }
+        }
+
+        private sealed class AttemptResult
+        {
+            internal int Status;
+            internal string Text;
+            internal string Body;
+            internal long RetryAfterMillis;
+            internal System.Exception Error;
+            internal bool Accepted => Status >= 200 && Status < 300;
+            internal bool Retryable => Status == 0 || Status == 408 || Status == 429 || (Status >= 500 && Status < 600);
+            internal string RetryReason
+            {
+                get
+                {
+                    if (Status == 401) return "invalid-write-key";
+                    if (Status != 0) return "server-" + Status;
+                    bool timeout = Error is OperationCanceledException || Error is TimeoutException;
+#if NET35
+                    var webError = Error as WebException;
+                    timeout |= webError != null && (webError.Status == WebExceptionStatus.Timeout ||
+                                                    webError.Status == WebExceptionStatus.RequestCanceled);
+#endif
+                    return timeout ? "client-timeout" : "client-network";
+                }
+            }
+        }
 
         private readonly long _maxCycleMillis;
 
@@ -252,7 +332,10 @@ namespace RudderStack.Request
         /// </summary>
         public TimeSpan Timeout { get; set; }
 
-        internal BlockingRequestHandler(RudderClient client, TimeSpan timeout) : this(client, timeout, null, new Backo(max: 10000, jitter: 5000)) // Set maximum waiting limit to 10s and jitter to 5s
+        internal BlockingRequestHandler(RudderClient client, TimeSpan timeout) : this(client, timeout, null,
+            new Backo(max: !client.Config.Async && client.Config.MaxRetryTime.HasValue
+                ? (int)Math.Min(int.MaxValue, Math.Max(0, client.Config.MaxRetryTime.Value.TotalMilliseconds))
+                : 10000, jitter: 5000))
         {
         }
         internal BlockingRequestHandler(RudderClient client, TimeSpan timeout, Backo backo) : this(client, timeout, null, backo)
@@ -311,14 +394,60 @@ namespace RudderStack.Request
 
         public Task MakeRequest(Batch batch)
         {
-            return MakeRequestWithOutcome(batch, null);
+            return Send(batch, null, false);
         }
 
-        public async Task<BatchRequestOutcome> MakeRequestWithOutcome(Batch batch, TimeSpan? deadlineBudget)
+        public Task<BatchRequestOutcome> MakeRequestWithOutcome(Batch batch, TimeSpan? deadlineBudget)
         {
-            Stopwatch watch = new Stopwatch();
-            // Each batch gets its own retry counter. Concurrent flush workers share this handler.
-            Backo backo = _backo.Copy();
+            return Send(batch, deadlineBudget, true);
+        }
+
+        public bool CanRetryBefore(Batch batch, int remainingMillis)
+        {
+            lock (_pending)
+            {
+                RetryState state;
+                return _pending.TryGetValue(batch, out state) &&
+                    Math.Min(state.NextAttemptMillis, state.LifetimeMillis) - state.Age.ElapsedMilliseconds < remainingMillis;
+            }
+        }
+
+        public void ReportPendingFailures()
+        {
+            List<Batch> batches;
+            lock (_pending)
+            {
+                batches = new List<Batch>(_pending.Keys);
+            }
+            foreach (var batch in batches)
+            {
+                APIException failure;
+                lock (_pending)
+                {
+                    RetryState state;
+                    if (!_pending.TryGetValue(batch, out state) || state.LastFailure == null) continue;
+                    failure = state.Describe(DeliveryFailureKind.Retrying);
+                }
+                Fail(batch, failure, (long)failure.Elapsed.TotalMilliseconds);
+            }
+        }
+
+        private async Task<BatchRequestOutcome> Send(Batch batch, TimeSpan? deadlineBudget, bool queued)
+        {
+            var cycleWatch = Stopwatch.StartNew();
+            long cycleMillis = Math.Min(_maxCycleMillis, (long)(deadlineBudget?.TotalMilliseconds ?? _maxCycleMillis));
+            RetryState state;
+            lock (_pending)
+            {
+                if (!_pending.TryGetValue(batch, out state))
+                {
+                    var lifetime = queued
+                        ? _client.Config.MaxRetryTime ?? TimeSpan.FromSeconds(300)
+                        : TimeSpan.FromMilliseconds(cycleMillis);
+                    state = new RetryState(_backo.Copy(), Math.Max(0L, (long)lifetime.TotalMilliseconds));
+                    _pending.Add(batch, state);
+                }
+            }
             try
             {
                 Uri uri = new Uri(_client.Config.DataPlaneUrl + "/v1/batch");
@@ -336,8 +465,6 @@ namespace RudderStack.Request
                     _httpClient.Headers.Set("Authorization", authorization);
                     _httpClient.Headers.Set("Content-Type", "application/json; charset=utf-8");
                 }
-#else
-                _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", BasicAuthHeader(batch.WriteKey, string.Empty));
 #endif
                 // Prepare request data;
                 var requestData = Encoding.UTF8.GetBytes(json);
@@ -350,8 +477,6 @@ namespace RudderStack.Request
                     {
                         _httpClient.Headers.Set(HttpRequestHeader.ContentEncoding, "gzip");
                     }
-#else
-                    // _httpClient.DefaultRequestHeaders.Add("Content-Encoding", "gzip");
 #endif
 
                     // Compress request data with GZip
@@ -372,391 +497,240 @@ namespace RudderStack.Request
                     { "batch size", batch.batch.Count }
                 });
 
-                // Retries with exponential backoff bounded to one retry cycle (< 1 minute by default)
-                int statusCode = (int)HttpStatusCode.OK;
-                string statusText = string.Empty;
-                string responseStr = "";
-                System.Exception lastException = null;
-                bool succeeded = false;
-                bool retryableFailure = false;
-                long maxCycleMillis = _maxCycleMillis;
-                if (deadlineBudget.HasValue)
+                while (true)
                 {
-                    var budgetMillis = Math.Max(1L, (long)deadlineBudget.Value.TotalMilliseconds);
-                    if (budgetMillis < maxCycleMillis)
+                    long remainingLifetime = state.LifetimeMillis - state.Age.ElapsedMilliseconds;
+                    long remainingCycle = cycleMillis - cycleWatch.ElapsedMilliseconds;
+                    long delay = Math.Max(0, state.NextAttemptMillis - state.Age.ElapsedMilliseconds);
+                    if (state.Attempts > 0)
                     {
-                        maxCycleMillis = budgetMillis;
-                    }
-                }
-                Stopwatch cycleWatch = Stopwatch.StartNew();
-                int attemptsMade = 0;
-
-                // The first attempt always runs, whatever the backoff settings.
-                while (attemptsMade == 0 || !backo.HasReachedMax)
-                {
-                    long remainingBeforeAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
-                    if (attemptsMade > 0 && remainingBeforeAttempt <= 0)
-                    {
-                        break;
-                    }
-                    attemptsMade++;
-                    // One deadline for the whole attempt: headers, body read and abort timer. It is the request
-                    // timeout, or the remaining cycle budget when that is shorter.
-                    long attemptStartMillis = cycleWatch.ElapsedMilliseconds;
-                    int attemptLimitMillis = AttemptLimitMillis(remainingBeforeAttempt);
-#if NET35
-                    watch.Start();
-                    // Each attempt owns its client, request and abort timer, so a concurrent flush on another
-                    // worker can neither hit WebClient's concurrent-I/O error nor clear this attempt's deadline.
-                    HttpClient ownedAttemptClient = _ownsHttpClient ? CreateAttemptClient(authorization, _client.Config.Gzip) : null;
-                    IHttpClient attemptClient = ownedAttemptClient ?? _httpClient;
-                    HttpClient net35Client = attemptClient as HttpClient;
-                    TimeSpan previousTimeout = net35Client != null ? net35Client.Timeout : Timeout;
-                    if (net35Client != null)
-                    {
-                        net35Client.Timeout = TimeSpan.FromMilliseconds(attemptLimitMillis);
-                        net35Client.ResetCapturedResponse();
-                    }
-
-                    Timer abortTimer = null;
-                    string completedErrorBody = null;
-                    try
-                    {
-                        if (net35Client != null)
+                        if (remainingLifetime <= delay)
+                            break;
+                        if (remainingCycle <= delay)
                         {
-                            // ReadWriteTimeout bounds each read, so a body that trickles in can outlast it. This timer
-                            // ends the attempt at its deadline.
-                            abortTimer = new Timer(_ => net35Client.AbortActiveRequest(), null, attemptLimitMillis, System.Threading.Timeout.Infinite);
-                        }
-                        /*
-                         Tls = 0xc0
-                         Tls11 = 0x300
-                         Tls12 = 0xc00
-                          The default security protocol on the .NET version 3.5 is Tls, but Tls12 is the established standard now, hence setting it
-                          manually using the below statement.
-                        */
-                        ServicePointManager.SecurityProtocol = (SecurityProtocolType)(0xc0 | 0x300 | 0xc00);
-                        var responseBytes = attemptClient.UploadData(uri, "POST", requestData);
-                        int completedStatusCode;
-                        string completedStatusText;
-                        if (net35Client != null
-                            && net35Client.TryGetCapturedResponse(out completedStatusCode, out completedStatusText)
-                            && (completedStatusCode < 200 || completedStatusCode >= 300))
-                        {
-                            // On Mono an error status does not throw (see HttpClient.DisableMonoErrorBodyBuffering).
-                            // Classify it like the WebException that other runtimes raise.
-                            completedErrorBody = Encoding.UTF8.GetString(responseBytes);
-                            throw new WebException(
-                                "The remote server returned an error: (" + completedStatusCode + ") " + completedStatusText + ".",
-                                WebExceptionStatus.ProtocolError);
-                        }
-                        watch.Stop();
-                        Succeed(batch, watch.ElapsedMilliseconds);
-                        statusCode = 200;
-                        succeeded = true;
-                        break;
-                    }
-                    catch (WebException ex)
-                    {
-                        watch.Stop();
-                        lastException = ex;
-
-                        var response = ex.Response as HttpWebResponse;
-                        responseStr = completedErrorBody ?? "";
-
-                        // Classify from the status that arrived with the headers. WebClient may abort the request
-                        // or lose ex.Response when the body read fails, which would otherwise look like status 0.
-                        int capturedStatusCode;
-                        string capturedStatusText;
-                        if (net35Client != null && net35Client.TryGetCapturedResponse(out capturedStatusCode, out capturedStatusText))
-                        {
-                            statusCode = capturedStatusCode;
-                            statusText = capturedStatusText;
-                        }
-                        else
-                        {
-                            statusCode = 0;
-                            statusText = string.Empty;
-                            if (response != null)
-                            {
-                                try
-                                {
-                                    statusCode = (int)response.StatusCode;
-                                    statusText = response.StatusDescription ?? response.StatusCode.ToString();
-                                }
-                                catch (ObjectDisposedException)
-                                {
-                                    // The response was closed with the aborted request.
-                                }
-                            }
-                        }
-
-                        if (statusCode >= 200 && statusCode < 300)
-                        {
-                            // The server accepted the batch; only reading the success body failed. Do not send it again.
-                            lastException = null;
-                            Succeed(batch, watch.ElapsedMilliseconds);
-                            succeeded = true;
+                            if (queued) return BatchRequestOutcome.RetryableFailure;
                             break;
                         }
-
-                        if (response != null)
+                        if (delay > 0)
                         {
-                            try
-                            {
-                                var stream = response.GetResponseStream();
-                                if (stream != null)
-                                {
-                                    using (var reader = new System.IO.StreamReader(stream, Encoding.UTF8))
-                                    {
-                                        responseStr = reader.ReadToEnd();
-                                    }
-                                }
-                            }
-                            catch
-                            {
-                                // Preserve HTTP status if response body stream was aborted.
-                            }
-                        }
-                        if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || statusCode == 0)
-                        {
-                            retryableFailure = true;
-                            var delay = backo.AttemptTime();
-                            long remainingAfterAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
-                            if (remainingAfterAttempt <= 0 || delay >= remainingAfterAttempt)
-                            {
-                                break;
-                            }
-                            Thread.Sleep(delay);
-                            if (statusCode == 429)
-                            {
-                                Logger.Info($"Too many request at the moment CurrentAttempt:{backo.CurrentAttempt} Retrying to send request", new Dict
-                                {
-                                    { "batch id", batch.MessageId },
-                                    { "statusCode", statusCode },
-                                    { "duration (ms)", watch.ElapsedMilliseconds }
-                                });
-                            }
-                            else
-                            {
-                                Logger.Info($"Internal RudderStack Server error CurrentAttempt:{backo.CurrentAttempt} Retrying to send request", new Dict
-                                {
-                                    { "batch id", batch.MessageId },
-                                    { "statusCode", statusCode },
-                                    { "duration (ms)", watch.ElapsedMilliseconds }
-                                });
-                            }
+#if NET35
+                            Thread.Sleep((int)delay);
+#else
+                            await Task.Delay((int)delay).ConfigureAwait(false);
+#endif
+                            // A late timer must recheck both deadlines before starting another request.
                             continue;
                         }
-                        else
-                        {
-                            retryableFailure = false;
-                            //If status code is greater or equal than 400 but not 429 should indicate is client error.
-                            //All other types of HTTP Status code are not errors (Between 100 and 399)
+                        // Direct sends retain the existing backoff stopping condition.
+                        if (!queued && state.Backoff.HasReachedMax)
                             break;
-                        }
-
                     }
-                    finally
+                    else if (queued && remainingCycle <= 0)
                     {
-                        abortTimer?.Dispose();
-                        if (net35Client != null)
-                        {
-                            net35Client.ClearActiveRequest();
-                            if (ownedAttemptClient == null)
-                            {
-                                net35Client.Timeout = previousTimeout;
-                            }
-                        }
-                        ownedAttemptClient?.Dispose();
+                        return BatchRequestOutcome.RetryableFailure;
                     }
 
+                    int limit = AttemptLimitMillis(Math.Min(remainingLifetime, remainingCycle));
+                    lock (_pending)
+                    {
+                        state.Age.Start();
+                        state.Attempts++;
+                    }
+#if NET35
+                    var result = SendAttempt(uri, authorization, requestData, limit);
 #else
-                    watch.Start();
-
-                    ByteArrayContent content = new ByteArrayContent(requestData);
-                    content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-                    if (_client.Config.Gzip)
+                    var result = await SendAttempt(uri, batch.WriteKey, requestData, limit).ConfigureAwait(false);
+#endif
+                    if (result.Accepted)
                     {
-                        content.Headers.ContentEncoding.Add("gzip");
+                        lock (_pending) { _pending.Remove(batch); }
+                        Succeed(batch, state.Age.ElapsedMilliseconds);
+                        return BatchRequestOutcome.Succeeded;
                     }
 
-                    HttpResponseMessage response = null;
-                    responseStr = "";
-                    statusCode = 0;
-                    statusText = string.Empty;
-                    bool retry = false;
-                    try
+                    if (result.Body != null && result.Body.Contains("Invalid JSON"))
                     {
-                        using (var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content })
-                        using (var attemptCts = new CancellationTokenSource(attemptLimitMillis))
-                        {
-                            response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, attemptCts.Token).ConfigureAwait(false);
-                            if (response != null)
-                            {
-                                statusCode = (int)response.StatusCode;
-                                statusText = !string.IsNullOrEmpty(response.ReasonPhrase)
-                                    ? response.ReasonPhrase
-                                    : response.StatusCode.ToString();
-                            }
-                            lastException = null;
-
-                            if (response != null && statusCode >= 200 && statusCode < 300)
-                            {
-                                response.Dispose();
-                                watch.Stop();
-                                Succeed(batch, watch.ElapsedMilliseconds);
-                                succeeded = true;
-                                break;
-                            }
-
-                            if (response != null && response.Content != null)
-                            {
-                                try
-                                {
-                                    // The error-body read gets only what is left of this attempt's deadline.
-                                    // Disposing the response does not always end a pending read promptly, so race it with a timer.
-                                    long bodyBudgetMillis = Math.Max(1L, attemptLimitMillis - (cycleWatch.ElapsedMilliseconds - attemptStartMillis));
-                                    var readTask = response.Content.ReadAsStringAsync();
-                                    using (var bodyTimerCts = new CancellationTokenSource())
-                                    {
-                                        var bodyTimer = Task.Delay(TimeSpan.FromMilliseconds(bodyBudgetMillis), bodyTimerCts.Token);
-                                        var completed = await Task.WhenAny(readTask, bodyTimer).ConfigureAwait(false);
-                                        bodyTimerCts.Cancel();
-                                        if (completed == readTask)
-                                        {
-                                            responseStr = await readTask.ConfigureAwait(false);
-                                        }
-                                        else
-                                        {
-                                            ObserveFault(readTask);
-                                            lastException = new TimeoutException("Timed out after " + bodyBudgetMillis + " ms while reading the response body.");
-                                        }
-                                    }
-                                }
-                                catch (System.Exception bodyEx)
-                                {
-                                    // Preserve the already-received HTTP status code & text if reading the error body is interrupted.
-                                    lastException = bodyEx;
-                                }
-                                finally
-                                {
-                                    response.Dispose();
-                                }
-                            }
-                        }
+                        Logger.Error("The data plane returned Invalid JSON. Verify support for gzip request bodies.");
                     }
-                    catch (TaskCanceledException e)
+                    result.Body = ExtractServerReason(result.Body);
+                    lock (_pending)
                     {
-                        lastException = e;
-                        Logger.Info("HTTP Post failed with exception of type TaskCanceledException", new Dict
+                        state.LastFailure = result;
+                        if (!result.Retryable || state.Attempts >= MaxAttempts)
                         {
-                            { "batch id", batch.MessageId },
-                            { "reason", e.Message },
-                            { "duration (ms)", watch.ElapsedMilliseconds }
-                        });
-                        retry = true;
-                    }
-                    catch (OperationCanceledException e)
-                    {
-                        lastException = e;
-                        Logger.Info("HTTP Post failed with exception of type OperationCanceledException", new Dict
-                        {
-                            { "batch id", batch.MessageId },
-                            { "reason", e.Message },
-                            { "duration (ms)", watch.ElapsedMilliseconds }
-                        });
-                        retry = true;
-                    }
-                    catch (HttpRequestException e)
-                    {
-                        lastException = e;
-                        Logger.Info("HTTP Post failed with exception of type HttpRequestException", new Dict
-                        {
-                            { "batch id", batch.MessageId },
-                            { "reason", e.Message },
-                            { "duration (ms)", watch.ElapsedMilliseconds }
-                        });
-                        retry = true;
-                    }
-                    catch (System.Exception e)
-                    {
-                        lastException = e;
-                        Logger.Info("HTTP Post failed with exception of type Exception", new Dict
-                        {
-                            { "batch id", batch.MessageId },
-                            { "reason", e.Message },
-                            { "duration (ms)", watch.ElapsedMilliseconds }
-                        });
-                        retry = true;
-                    }
-
-                    watch.Stop();
-                    if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || (statusCode == 0 && retry))
-                    {
-                        retryableFailure = true;
-                        var delay = backo.AttemptTime();
-                        long remainingAfterAttempt = maxCycleMillis - cycleWatch.ElapsedMilliseconds;
-                        if (remainingAfterAttempt <= 0 || delay >= remainingAfterAttempt)
-                        {
+                            _pending.Remove(batch);
                             break;
                         }
-                        await Task.Delay(delay).ConfigureAwait(false);
-                        if (statusCode == 429)
-                        {
-                            Logger.Info($"Too many request at the moment CurrentAttempt:{backo.CurrentAttempt} Retrying to send request", new Dict
-                            {
-                                { "batch id", batch.MessageId },
-                                { "statusCode", statusCode },
-                                { "duration (ms)", watch.ElapsedMilliseconds }
-                            });
-                        }
-                        else
-                        {
-                            Logger.Info($"Internal RudderStack Server error CurrentAttempt:{backo.CurrentAttempt} Retrying to send request", new Dict
-                            {
-                                { "batch id", batch.MessageId },
-                                { "statusCode", statusCode },
-                                { "duration (ms)", watch.ElapsedMilliseconds }
-                            });
-                        }
+                        long delayMillis = Math.Max(result.RetryAfterMillis, state.Backoff.AttemptTime());
+                        state.NextAttemptMillis = state.Age.ElapsedMilliseconds + delayMillis;
                     }
-                    else
-                    {
-                        retryableFailure = false;
-                        //HTTP status codes smaller than 500 or greater than 600 except for 429 are either Client errors or a correct status
-                        //This means it should not retry
-                        break;
-                    }
-#endif
                 }
 
-                if (!succeeded)
-                {
-                    string reason = ExtractServerReason(responseStr);
-                    if (string.IsNullOrEmpty(reason) && lastException != null)
-                    {
-                        reason = lastException.Message;
-                    }
-
-                    if (responseStr.Contains("Invalid JSON"))
-                    {
-                        Logger.Error($"Received Invalid JSON as response back from the dataPlane with status code: {statusCode}, Please verify if the current version of your dataplane supports gzip compression of the request body");
-                    }
-
-                    Fail(batch, new APIException(statusCode, statusText, reason, lastException), watch.ElapsedMilliseconds);
-                    return retryableFailure ? BatchRequestOutcome.RetryableFailure : BatchRequestOutcome.PermanentFailure;
-                }
-
-                return BatchRequestOutcome.Succeeded;
+                lock (_pending) { _pending.Remove(batch); }
+                var kind = state.LastFailure.Retryable ? DeliveryFailureKind.RetryExhausted : DeliveryFailureKind.Terminal;
+                Fail(batch, state.Describe(kind), state.Age.ElapsedMilliseconds);
+                return BatchRequestOutcome.PermanentFailure;
             }
             catch (System.Exception e)
             {
-                watch.Stop();
-                Fail(batch, e, watch.ElapsedMilliseconds);
+                lock (_pending) { _pending.Remove(batch); }
+                Fail(batch, e, state.Age.ElapsedMilliseconds);
                 return BatchRequestOutcome.PermanentFailure;
             }
         }
+
+#if NET35
+        private AttemptResult SendAttempt(Uri uri, string authorization, byte[] data, int limit)
+        {
+            var result = new AttemptResult();
+            using (var owned = _ownsHttpClient ? CreateAttemptClient(authorization, _client.Config.Gzip) : null)
+            {
+                var transport = owned ?? _httpClient;
+                var client = transport as HttpClient;
+                if (client != null)
+                {
+                    client.Timeout = TimeSpan.FromMilliseconds(limit);
+                    client.ResetCapturedResponse();
+                }
+                using (var timer = new Timer(_ => client?.AbortActiveRequest(), null, limit, System.Threading.Timeout.Infinite))
+                {
+                    try
+                    {
+                        ServicePointManager.SecurityProtocol = (SecurityProtocolType)(0xc0 | 0x300 | 0xc00);
+                        var bytes = transport.UploadData(uri, "POST", data);
+                        result.Status = 200;
+                        if (client != null && client.TryGetCapturedResponse(out result.Status, out result.Text) && !result.Accepted)
+                            result.Body = Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, DiagnosticByteLimit));
+                    }
+                    catch (System.Exception ex)
+                    {
+                        result.Error = ex;
+                        if (client != null) client.TryGetCapturedResponse(out result.Status, out result.Text);
+                        using (var response = (ex as WebException)?.Response as HttpWebResponse)
+                        {
+                            if (response != null)
+                            {
+                                try
+                                {
+                                    result.Status = (int)response.StatusCode;
+                                    result.Text = response.StatusDescription;
+                                    using (var stream = response.GetResponseStream())
+                                    {
+                                        var bytes = ReadDiagnosticPrefix(stream);
+                                        result.Body = Encoding.UTF8.GetString(bytes);
+                                    }
+                                }
+                                catch (System.Exception bodyError)
+                                {
+                                    result.Error = bodyError;
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (client != null)
+                        {
+                            result.RetryAfterMillis = ParseRetryAfter(client.RetryAfter);
+                            client.ClearActiveRequest();
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+
+        internal static byte[] ReadDiagnosticPrefix(Stream stream)
+        {
+            using (var body = new MemoryStream())
+            {
+                var buffer = new byte[4096];
+                while (stream != null && body.Length < DiagnosticByteLimit)
+                {
+                    int read = stream.Read(buffer, 0, Math.Min(buffer.Length, DiagnosticByteLimit - (int)body.Length));
+                    if (read == 0) break;
+                    body.Write(buffer, 0, read);
+                }
+                return body.ToArray();
+            }
+        }
+#else
+        private async Task<AttemptResult> SendAttempt(Uri uri, string writeKey, byte[] data, int limit)
+        {
+            var result = new AttemptResult();
+            using (var deadline = new CancellationTokenSource(limit))
+            using (var request = new HttpRequestMessage(HttpMethod.Post, uri))
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Basic", BasicAuthHeader(writeKey, string.Empty));
+                request.Content = new ByteArrayContent(data);
+                request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                if (_client.Config.Gzip) request.Content.Headers.ContentEncoding.Add("gzip");
+                try
+                {
+                    using (var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+                        deadline.Token).ConfigureAwait(false))
+                    {
+                        result.Status = (int)response.StatusCode;
+                        result.Text = response.ReasonPhrase;
+                        IEnumerable<string> values;
+                        if (response.Headers.TryGetValues("Retry-After", out values))
+                        {
+                            foreach (string value in values)
+                            {
+                                result.RetryAfterMillis = ParseRetryAfter(value);
+                                break;
+                            }
+                        }
+                        if (!result.Accepted && response.Content != null)
+                        {
+                            var read = ReadDiagnosticPrefix(response.Content, deadline.Token);
+                            // Older transports can ignore cancellation during a body read.
+                            var expired = new TaskCompletionSource<bool>();
+                            using (deadline.Token.Register(() => expired.TrySetResult(true)))
+                            {
+                                if (await Task.WhenAny(read, expired.Task).ConfigureAwait(false) == read)
+                                    result.Body = await read.ConfigureAwait(false);
+                                else
+                                {
+                                    ObserveFault(read);
+                                    result.Error = new TimeoutException("Timed out while reading the response body.");
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (System.Exception ex)
+                {
+                    result.Error = ex;
+                }
+            }
+            return result;
+        }
+
+        private static async Task<string> ReadDiagnosticPrefix(HttpContent content, CancellationToken token)
+        {
+            var stream = await content.ReadAsStreamAsync().ConfigureAwait(false);
+            using (var body = new MemoryStream())
+            {
+                var buffer = new byte[4096];
+                while (body.Length < DiagnosticByteLimit)
+                {
+                    int count = Math.Min(buffer.Length, DiagnosticByteLimit - (int)body.Length);
+                    int read = await stream.ReadAsync(buffer, 0, count, token).ConfigureAwait(false);
+                    if (read == 0) break;
+                    body.Write(buffer, 0, read);
+                }
+                // Decode only the captured prefix. Preserve the response charset and BOM handling.
+                var charset = content.Headers.ContentType?.CharSet;
+                var encoding = string.IsNullOrEmpty(charset) ? Encoding.UTF8 : Encoding.GetEncoding(charset.Trim('"'));
+                body.Position = 0;
+                using (var reader = new StreamReader(body, encoding, true))
+                {
+                    return reader.ReadToEnd();
+                }
+            }
+        }
+#endif
 
 #if NET35
         private HttpClient CreateAttemptClient(string authorization, bool gzip)
@@ -794,6 +768,16 @@ namespace RudderStack.Request
                 limit = Math.Min(limit, (long)Timeout.TotalMilliseconds);
             }
             return (int)Math.Max(1L, Math.Min(int.MaxValue, limit));
+        }
+
+        // Retry-After delay-seconds is supported on all targets. Invalid headers use the normal backoff.
+        private static long ParseRetryAfter(string header)
+        {
+            long seconds;
+            return long.TryParse(header?.Trim(), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out seconds)
+                ? Math.Min(seconds, TimeSpan.MaxValue.Ticks / TimeSpan.TicksPerSecond) * 1000
+                : 0;
         }
 
         private void Fail(Batch batch, System.Exception e, long duration)
@@ -844,9 +828,10 @@ namespace RudderStack.Request
                 var token = JToken.Parse(trimmed);
                 if (token is JObject obj)
                 {
-                    var reasonToken = obj["error"] ?? obj["message"];
-                    if (reasonToken != null && reasonToken.Type != JTokenType.Null)
+                    foreach (var key in new[] { "error", "message" })
                     {
+                        var reasonToken = obj[key];
+                        if (reasonToken == null || reasonToken.Type == JTokenType.Null) continue;
                         var extracted = reasonToken.Type == JTokenType.String
                             ? reasonToken.Value<string>()
                             : reasonToken.ToString(Formatting.None);

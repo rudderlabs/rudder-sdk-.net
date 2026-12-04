@@ -92,6 +92,7 @@ namespace RudderStack.Flush
             lock (_semaphoreLock)
             {
                 _semaphoreUsers--;
+                if (_semaphoreUsers == 0) Monitor.PulseAll(_semaphoreLock);
                 if (_semaphoreUsers == 0 && _disposed && !_semaphoreDisposed)
                 {
                     _semaphoreDisposed = true;
@@ -106,7 +107,9 @@ namespace RudderStack.Flush
             }
         }
 
-        private async Task PerformFlush(bool stopOnBatchFailure = false, Stopwatch flushWatch = null, int flushDeadlineMillis = 0)
+        internal Task PerformFlush() => PerformFlush(null, 0);
+
+        private async Task PerformFlush(Stopwatch flushWatch, int flushDeadlineMillis)
         {
             if (!TryEnterSemaphoreScope())
             {
@@ -116,14 +119,15 @@ namespace RudderStack.Flush
             bool acquired = false;
             try
             {
-                if (!_semaphore.WaitOne(1))
+                var waitMillis = flushWatch == null ? 1 : (int)Math.Max(0, flushDeadlineMillis - flushWatch.ElapsedMilliseconds);
+                if (!_semaphore.WaitOne(waitMillis))
                 {
                     Logger.Debug("Skipping flush. Workload limit has been reached");
                     return;
                 }
                 acquired = true;
 
-                await FlushImpl(stopOnBatchFailure, flushWatch, flushDeadlineMillis).ConfigureAwait(false);
+                await FlushImpl(flushWatch, flushDeadlineMillis).ConfigureAwait(false);
             }
             catch
             {
@@ -140,53 +144,82 @@ namespace RudderStack.Flush
         }
 
         /// <summary>
-        /// Blocks until queued messages are flushed, or returns after one retry cycle when delivery fails.
+        /// Waits for queued delivery for up to 45 seconds. Pending retries continue while the client is open.
         /// </summary>
         public void Flush()
         {
+#if NET35
+            // AsyncBridge's GetResult requires the task to have already completed.
+            var task = FlushAsync();
+            ((IAsyncResult)task).AsyncWaitHandle.WaitOne();
+            task.GetAwaiter().GetResult();
+#else
             FlushAsync().GetAwaiter().GetResult();
+#endif
         }
 
         public async Task FlushAsync()
         {
             var flushWatch = Stopwatch.StartNew();
-            await PerformFlush(stopOnBatchFailure: true, flushWatch: flushWatch, flushDeadlineMillis: _flushWaitTimeoutMillis).ConfigureAwait(false);
-            var remainingMillis = (int)Math.Max(0, _flushWaitTimeoutMillis - flushWatch.ElapsedMilliseconds);
-            WaitWorkersToBeReleased(remainingMillis);
-        }
-
-        private void WaitWorkersToBeReleased(int timeoutMillis)
-        {
-            if (!TryEnterSemaphoreScope())
+            var completed = new TaskCompletionSource<bool>();
+            using (var deadline = new Timer(_ => completed.TrySetResult(false), null,
+                _flushWaitTimeoutMillis, Timeout.Infinite))
             {
-                return;
-            }
-
-            var acquired = 0;
-            var watch = Stopwatch.StartNew();
-            try
-            {
-                for (var i = 0; i < _threads; i++)
+                // In particular, net35 HTTP and semaphore waits can block synchronously.
+                // Keep the caller deadline independent of the worker and its timers.
+#if NET35
+                ThreadPool.QueueUserWorkItem(async _ =>
+#else
+                _ = Task.Run(async () =>
+#endif
                 {
-                    var remaining = (int)Math.Max(0, timeoutMillis - watch.ElapsedMilliseconds);
-                    if (!_semaphore.WaitOne(remaining))
+                    try
                     {
-                        break;
+                        int remaining;
+                        do
+                        {
+                            await PerformFlush(flushWatch, _flushWaitTimeoutMillis).ConfigureAwait(false);
+                            WaitForWorkers(flushWatch);
+                            remaining = (int)Math.Max(0, _flushWaitTimeoutMillis - flushWatch.ElapsedMilliseconds);
+                        } while (!_continue.Token.IsCancellationRequested && remaining > 0 && HasWorkBefore(remaining));
+                        completed.TrySetResult(true);
                     }
-                    acquired++;
-                }
+                    catch (System.Exception ex)
+                    {
+                        completed.TrySetException(ex);
+                    }
+                });
+                await completed.Task.ConfigureAwait(false);
             }
-            finally
+            (_requestHandler as IOutcomeRequestHandler)?.ReportPendingFailures();
+        }
+
+        private bool HasWorkBefore(int remainingMillis)
+        {
+            if (!_queue.IsEmpty) return true;
+            var handler = _requestHandler as IOutcomeRequestHandler;
+            if (handler == null) return false;
+            foreach (var batch in _retryBatches)
             {
-                if (acquired > 0)
+                if (handler.CanRetryBefore(batch, remainingMillis)) return true;
+            }
+            return false;
+        }
+
+        private void WaitForWorkers(Stopwatch flushWatch)
+        {
+            lock (_semaphoreLock)
+            {
+                while (_semaphoreUsers > 0)
                 {
-                    _semaphore.Release(acquired);
+                    int remaining = (int)Math.Max(0, _flushWaitTimeoutMillis - flushWatch.ElapsedMilliseconds);
+                    if (remaining == 0) break;
+                    Monitor.Wait(_semaphoreLock, remaining);
                 }
-                ExitSemaphoreScope();
             }
         }
 
-        private async Task FlushImpl(bool stopOnBatchFailure = false, Stopwatch flushWatch = null, int flushDeadlineMillis = 0)
+        private async Task FlushImpl(Stopwatch flushWatch, int flushDeadlineMillis)
         {
             var current = new List<BaseAction>();
             var currentSize = 0;
@@ -199,11 +232,9 @@ namespace RudderStack.Flush
                 }
 
                 Batch batch = null;
-                bool fromRetryQueue = false;
                 if (remainingRetryBatches > 0 && _retryBatches.TryDequeue(out batch))
                 {
                     remainingRetryBatches--;
-                    fromRetryQueue = true;
                 }
                 else
                 {
@@ -258,18 +289,6 @@ namespace RudderStack.Flush
                     {
                         // Retain retryable batches for background recovery on the next flush interval.
                         _retryBatches.Enqueue(batch);
-                        if (stopOnBatchFailure || !fromRetryQueue)
-                        {
-                            break;
-                        }
-                        // On background ticks, allow fresh queued batches a turn instead of
-                        // letting one failing retained batch starve the rest of the queue.
-                        continue;
-                    }
-
-                    if (stopOnBatchFailure && outcome == BatchRequestOutcome.PermanentFailure)
-                    {
-                        break;
                     }
                 }
             }
