@@ -10,14 +10,20 @@ For general usage, see [README.md](./README.md).
 
 In 2.x, `RudderConfig` defaulted `dataPlaneUrl` to `https://hosted.rudderlabs.com`, and one-argument helpers such as `new RudderClient(writeKey)`, `RudderAnalytics.Initialize(writeKey)`, and `services.AddAnalytics(writeKey)` relied on that default.
 
-In 3.0, there is **no default data plane URL**:
+In 3.0, there is **no default data plane URL**. A missing URL fails in one of two ways:
 
-- `new RudderConfig(dataPlaneUrl)` requires a valid `http://` or `https://` `dataPlaneUrl` with a host and throws `ArgumentException` naming `dataPlaneUrl` when missing, blank, scheme-only, missing a scheme, or invalid.
-- `RudderConfig.SetHost(host)` validates the value with the same rule and throws `ArgumentException` when invalid.
-- `new RudderClient(writeKey)` is replaced by `new RudderClient(writeKey, dataPlaneUrl)` (and `new RudderClient(writeKey, config)` throws `ArgumentNullException` when `config` is `null`).
-- `RudderAnalytics.Initialize(writeKey)` is replaced by `RudderAnalytics.Initialize(writeKey, dataPlaneUrl)` (alongside `RudderAnalytics.Initialize(writeKey, config)`).
-- DI extensions `AddAnalytics(...)` now require either `dataPlaneUrl` or a non-null `RudderConfig`.
-- **Precompiled integrations / class libraries:** In C#, optional parameter defaults are compiled into the calling assembly. Any precompiled library built against v2 that invoked `new RudderConfig()` with the default parameter keeps embedding `https://hosted.rudderlabs.com` even if the host application upgrades the SDK package. Update and rebuild those libraries against v3 with an explicit `dataPlaneUrl`.
+- **Compile error when you omit the argument.** The one-argument forms no longer exist, so `new RudderConfig()`, `new RudderClient(writeKey)`, `RudderAnalytics.Initialize(writeKey)`, and `services.AddAnalytics(writeKey)` do not compile. Pass the data plane URL:
+  - `new RudderConfig(dataPlaneUrl)`
+  - `new RudderClient(writeKey, dataPlaneUrl)` or `new RudderClient(writeKey, config)`
+  - `RudderAnalytics.Initialize(writeKey, dataPlaneUrl)` or `RudderAnalytics.Initialize(writeKey, config)`
+  - `services.AddAnalytics(writeKey, dataPlaneUrl)` or `services.AddAnalytics(writeKey, config)`
+- **`ArgumentException` at setup when the value is not usable.** `new RudderConfig(dataPlaneUrl)`, `RudderConfig.SetHost(host)`, and the helpers above throw `ArgumentException` naming `dataPlaneUrl` when the value is:
+  - `null`, empty, or blank
+  - missing a scheme, scheme-only, not `http://` or `https://`, or without a host
+  - a URL with query parameters (`?key=value`) or a fragment (`#section`)
+- Passing a `null` `RudderConfig` to `new RudderClient(writeKey, config)`, `RudderAnalytics.Initialize(writeKey, config)`, or `services.AddAnalytics(writeKey, config)` throws `ArgumentNullException`.
+- `services.AddAnalytics(...)` from `RudderStack.Extensions` now returns `IServiceCollection`, so you can chain registrations. It returned `void` in 2.x.
+- **Precompiled integrations / class libraries:** In C#, optional parameter defaults are compiled into the calling assembly. Any precompiled library built against v2 that invoked `new RudderConfig()` with the default parameter keeps embedding `https://hosted.rudderlabs.com` even if the host application upgrades the SDK package. Libraries that called the v2 `AddAnalytics(...)` overloads fail at run time with `MissingMethodException`. Update and rebuild those libraries against v3 with an explicit `dataPlaneUrl`.
 
 ### Before (2.x)
 
