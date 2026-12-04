@@ -167,11 +167,7 @@ namespace RudderStack.Flush
             {
                 // In particular, net35 HTTP and semaphore waits can block synchronously.
                 // Keep the caller deadline independent of the worker and its timers.
-#if NET35
-                ThreadPool.QueueUserWorkItem(async _ =>
-#else
-                _ = Task.Run(async () =>
-#endif
+                async Task RunWorker()
                 {
                     try
                     {
@@ -188,7 +184,13 @@ namespace RudderStack.Flush
                     {
                         completed.TrySetException(ex);
                     }
-                });
+                }
+#if NET35
+                ThreadPool.QueueUserWorkItem(async _ => await RunWorker().ConfigureAwait(false));
+#else
+                // Run even after cancellation so the worker can complete the waiting flush.
+                _ = Task.Run(RunWorker, CancellationToken.None);
+#endif
                 await completed.Task.ConfigureAwait(false);
             }
             (_requestHandler as IOutcomeRequestHandler)?.QueuePendingFailures();
