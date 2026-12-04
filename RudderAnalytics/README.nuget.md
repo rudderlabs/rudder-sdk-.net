@@ -23,6 +23,8 @@ RudderAnalytics.Initialize(
 
 Subscribe to `RudderAnalytics.Client.Failed` to inspect failed sends (`APIException` carries `StatusCode`, `StatusText`, and `Reason`). The SDK never exits the process.
 
+In queued mode, `Flush()` waits up to 45 seconds for delivery. A `Failed` handler for a retained event (`APIException.IsFinal == false`) can run after the call returns. Keep the client open for retries.
+
 ## Send events
 
 ```csharp
