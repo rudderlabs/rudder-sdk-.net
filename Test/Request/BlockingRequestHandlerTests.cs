@@ -127,8 +127,8 @@ namespace RudderStack.Test.Request
             });
 
             var client = new RudderClient("key", new RudderConfig("https://dataplane.test"));
-            APIException captured = null;
-            client.Failed += (action, ex) => captured = ex as APIException;
+            var captured = new TaskCompletionSource<APIException>();
+            client.Failed += (action, ex) => captured.TrySetResult((APIException)ex);
 
             var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(10), new HttpClient(mockHttp.Object), new Backo(max: 5000, jitter: 0));
             var batch = new Batch("key", new List<BaseAction> { new Track("user-1", "TestEvent", null, null) });
@@ -137,10 +137,10 @@ namespace RudderStack.Test.Request
             var outcome = await handler.MakeRequestWithOutcome(batch, TimeSpan.FromMilliseconds(150));
             watch.Stop();
 
-            handler.ReportPendingFailures();
+            handler.QueuePendingFailures();
             Assert.AreEqual(BatchRequestOutcome.RetryableFailure, outcome);
             Assert.Less(watch.ElapsedMilliseconds, 1000);
-            Assert.IsNotNull(captured);
+            Assert.IsFalse((await captured.Task.WaitAsync(TimeSpan.FromSeconds(3))).IsFinal);
             client.Dispose();
         }
 
@@ -177,7 +177,12 @@ namespace RudderStack.Test.Request
                 var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(1), http,
                     new Backo(min: 200, max: 200, jitter: 0));
                 var failures = new List<APIException>();
-                client.Failed += (action, ex) => failures.Add((APIException)ex);
+                var notified = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                client.Failed += (action, ex) =>
+                {
+                    failures.Add((APIException)ex);
+                    notified.TrySetResult(true);
+                };
                 using (var flush = new AsyncIntervalFlushHandler(new SimpleBatchFactory("key"), handler,
                     100, 1, 60000, 1, flushWaitTimeoutMillis: 100))
                 {
@@ -185,6 +190,7 @@ namespace RudderStack.Test.Request
                     await flush.Process(track);
                     await flush.FlushAsync();
                     Assert.AreEqual(1, ids.Count);
+                    await notified.Task.WaitAsync(TimeSpan.FromSeconds(3));
                     var pending = failures[0];
                     Assert.AreEqual(DeliveryFailureKind.Retrying, pending.Kind);
                     Assert.IsFalse(pending.IsFinal);
@@ -238,8 +244,8 @@ namespace RudderStack.Test.Request
                 using (var flush = new AsyncIntervalFlushHandler(new SimpleBatchFactory("key"), handler,
                     100, 1, 60000, 1))
                 {
-                    var failures = new List<string>();
-                    client.Failed += (action, ex) => failures.Add(action.MessageId);
+                    var notified = new TaskCompletionSource<string>();
+                    client.Failed += (action, ex) => notified.TrySetResult(action.MessageId);
                     client.Succeeded += action => throw new InvalidOperationException("test hook failure");
                     var deferred = new Track("user", "deferred", null, null);
                     await flush.Process(deferred);
@@ -248,16 +254,17 @@ namespace RudderStack.Test.Request
                     Assert.AreEqual(2, sends);
                     Assert.AreEqual(1, client.Statistics.Succeeded);
                     Assert.AreEqual(0, client.Statistics.Failed);
-                    CollectionAssert.AreEqual(new[] { deferred.MessageId }, failures);
+                    Assert.AreEqual(deferred.MessageId, await notified.Task.WaitAsync(TimeSpan.FromSeconds(3)));
                 }
             }
         }
 
-        [Test]
-        public async Task FlushReportsLatestFailureWhileAnotherWorkerOwnsTheRetry()
+        [TestCase(true, true)]
+        [TestCase(false, false)]
+        public async Task BlockedRetryHandlerDoesNotExtendFlushOrOvertakeFinalOutcome(bool synchronous, bool recover)
         {
             var startedRetry = new TaskCompletionSource<bool>();
-            var accepted = new TaskCompletionSource<HttpResponseMessage>();
+            var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
             var calls = 0;
             var mockHttp = new Mock<HttpMessageHandler>();
             mockHttp.Protected().Setup<Task<HttpResponseMessage>>("SendAsync",
@@ -266,37 +273,126 @@ namespace RudderStack.Test.Request
                 {
                     if (++calls == 1) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
                     startedRetry.SetResult(true);
-                    return accepted.Task;
+                    return response.Task;
                 });
             using (var client = new RudderClient("key", new RudderConfig("https://dataplane.test")))
             using (var http = new HttpClient(mockHttp.Object))
+            using (var release = new ManualResetEventSlim())
             {
                 var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(5), http,
                     new Backo(min: 1, jitter: 0));
                 using (var flush = new AsyncIntervalFlushHandler(new SimpleBatchFactory("key"), handler,
                     100, 1, 60000, 1, flushWaitTimeoutMillis: 100))
                 {
-                    APIException failure = null;
-                    client.Failed += (action, ex) => failure = (APIException)ex;
+                    var entered = new TaskCompletionSource<APIException>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var notifications = new System.Collections.Concurrent.ConcurrentQueue<string>();
+                    client.Succeeded += action => notifications.Enqueue("Succeeded");
+                    client.Failed += (action, ex) =>
+                    {
+                        var failure = (APIException)ex;
+                        if (!failure.IsFinal)
+                        {
+                            notifications.Enqueue("Retrying");
+                            entered.TrySetResult(failure);
+                            flush.Flush(); // Reentrant flush shares this in-progress notification.
+                            release.Wait();
+                            notifications.Enqueue("Released");
+                        }
+                        else notifications.Enqueue(failure.Kind.ToString());
+                    };
                     await flush.Process(new Track("user", "event", null, null));
                     var worker = flush.PerformFlush();
                     await startedRetry.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    var foreground = synchronous ? Task.Run(flush.Flush) : Task.Run(flush.FlushAsync);
                     try
                     {
-                        await flush.FlushAsync().WaitAsync(TimeSpan.FromSeconds(3));
-                        Assert.IsFalse(worker.IsCompleted);
+                        var failure = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                        await foreground.WaitAsync(TimeSpan.FromSeconds(1));
                         Assert.AreEqual(DeliveryFailureKind.Retrying, failure.Kind);
                         Assert.AreEqual(503, failure.StatusCode);
                         Assert.AreEqual(2, failure.Attempts);
+                        await flush.FlushAsync().WaitAsync(TimeSpan.FromSeconds(1));
+                        Assert.AreEqual(0, client.Statistics.Failed);
+                        response.SetResult(new HttpResponseMessage(recover ? HttpStatusCode.OK : HttpStatusCode.BadRequest));
+                        Assert.ThrowsAsync<TimeoutException>(async () => await worker.WaitAsync(TimeSpan.FromMilliseconds(250)));
+                        CollectionAssert.AreEqual(new[] { "Retrying" }, notifications);
                     }
                     finally
                     {
-                        accepted.SetResult(new HttpResponseMessage(HttpStatusCode.OK));
-                        await worker;
+                        release.Set();
+                        response.TrySetResult(new HttpResponseMessage(HttpStatusCode.OK));
+                        await worker.WaitAsync(TimeSpan.FromSeconds(3));
+                        await foreground.WaitAsync(TimeSpan.FromSeconds(3));
                     }
                     Assert.AreEqual(2, calls);
-                    Assert.AreEqual(1, client.Statistics.Succeeded);
-                    Assert.AreEqual(0, client.Statistics.Failed);
+                    CollectionAssert.AreEqual(new[] { "Retrying", "Released", recover ? "Succeeded" : "Terminal" }, notifications);
+                    Assert.AreEqual(recover ? 1 : 0, client.Statistics.Succeeded);
+                    Assert.AreEqual(recover ? 0 : 1, client.Statistics.Failed);
+                }
+            }
+        }
+
+        [Test]
+        public async Task FlushHandsOffSecondBatchWhileFirstBatchHandlerIsBlocked()
+        {
+            var accepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var calls = 0;
+            var mockHttp = new Mock<HttpMessageHandler>();
+            mockHttp.Protected().Setup<Task<HttpResponseMessage>>("SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+                .ReturnsAsync(() =>
+                {
+                    if (++calls <= 2) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                    accepted.SetResult(true);
+                    return new HttpResponseMessage(HttpStatusCode.OK);
+                });
+
+            using (var client = new RudderClient("key", new RudderConfig("https://dataplane.test")))
+            using (var http = new HttpClient(mockHttp.Object))
+            using (var release = new ManualResetEventSlim())
+            {
+                var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(1), http,
+                    new Backo(min: 200, max: 200, jitter: 0));
+                using (var flush = new AsyncIntervalFlushHandler(new SimpleBatchFactory("key"), handler,
+                    100, 1, 60000, 1, flushWaitTimeoutMillis: 100))
+                {
+                    var first = new Track("user", "first", null, null);
+                    var second = new Track("user", "second", null, null);
+                    var secondBatch = new Batch("key", new List<BaseAction> { second });
+                    var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var notifications = new System.Collections.Concurrent.ConcurrentQueue<string>();
+                    client.Failed += (action, ex) =>
+                    {
+                        notifications.Enqueue(action.MessageId);
+                        if (action == first)
+                        {
+                            entered.TrySetResult(true);
+                            release.Wait();
+                        }
+                    };
+                    client.Succeeded += action => notifications.Enqueue("Succeeded");
+
+                    var slice = TimeSpan.FromMilliseconds(50);
+                    await handler.MakeRequestWithOutcome(new Batch("key", new List<BaseAction> { first }), slice);
+                    Task retry = null;
+                    try
+                    {
+                        await Task.Run(flush.FlushAsync).WaitAsync(TimeSpan.FromSeconds(1));
+                        await entered.Task.WaitAsync(TimeSpan.FromSeconds(1));
+                        await handler.MakeRequestWithOutcome(secondBatch, slice);
+                        for (var i = 0; i < 10; i++)
+                            await flush.FlushAsync().WaitAsync(TimeSpan.FromSeconds(1));
+
+                        retry = handler.MakeRequestWithOutcome(secondBatch, null);
+                        await accepted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                        CollectionAssert.AreEqual(new[] { first.MessageId }, notifications);
+                    }
+                    finally
+                    {
+                        release.Set();
+                        if (retry != null) await retry.WaitAsync(TimeSpan.FromSeconds(2));
+                    }
+                    CollectionAssert.AreEqual(new[] { first.MessageId, second.MessageId, "Succeeded" }, notifications);
                 }
             }
         }
