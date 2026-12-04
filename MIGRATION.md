@@ -1,6 +1,6 @@
 # Migrating from RudderStack .NET SDK 2.x to 3.0
 
-RudderStack .NET SDK `v3.0.0` requires an explicit data plane URL, enriches failed-send exceptions with the HTTP status code, status text, and server or transport reason, and limits the SDK wait in a queued `Flush()` to 45 seconds.
+RudderStack .NET SDK `v3.0.0` requires an explicit data plane URL, enriches failed-send exceptions with the HTTP status code, status text, and server or transport reason, and sets a 45-second foreground deadline for a queued `Flush()`.
 
 For general usage, see [README.md](./README.md).
 
@@ -102,7 +102,7 @@ client.Failed += (action, exception) =>
 
 ## 3. Bounded `Flush()` Behavior
 
-In queued mode (`async: true`, the default), `Flush()` and `FlushAsync()` share a single 45-second wait across batches, requests, retry delays, and workers. A flush can return earlier when delivery completes or all pending retries are due at or after its deadline. Application event handlers run inline. Time spent in application code can extend the call.
+In queued mode (`async: true`, the default), each call to `Flush()` or `FlushAsync()` has one 45-second deadline across batches, requests, retry delays, and workers. A flush can return earlier when delivery completes or all pending retries are due at or after its deadline. An application handler can remain blocked after the foreground deadline. The flush returns while the handler continues on a worker.
 
 The first delivery attempt starts a separate elapsed-time budget for the batch. The default is five minutes and at most ten HTTP attempts, including the first. For example, `SetMaxRetryTime(TimeSpan.FromMinutes(2))` allows two minutes across foreground and background attempts. Each queued flush still has its own 45-second wait. In direct mode (`async: false`), `SetMaxRetryTime` controls the existing backoff limit and there is no retry queue.
 
@@ -110,6 +110,8 @@ Transport failures, HTTP `408`, `429`, and `5xx` responses can retry with the sa
 
 On `HttpClient` targets, the SDK requests response headers first and reads up to 64 KiB from the error stream. On .NET Framework 3.5, it reads the same prefix through `HttpWebRequest`. Some Mono versions buffer an error response before exposing its headers. The SDK disables that buffering when the runtime supports it. If the runtime withholds the status until a read fails, the SDK can report only the transport failure.
 
-If a flush returns with a failed attempt still pending, `Failed` reports `Kind == DeliveryFailureKind.Retrying` and `IsFinal == false`. Keep the client alive so the background timer can retry. Resubmitting the event can duplicate delivery. A terminal HTTP rejection produces one final `Terminal` report per event. Exhausting either retry budget produces one final `RetryExhausted` report per event. Successful recovery raises `Succeeded`.
+Before returning, a flush queues a `Failed` notification for each retained batch with a known failure. Its handler receives `Kind == DeliveryFailureKind.Retrying` and `IsFinal == false` and can run after the flush returns. Overlapping notifications for the same attempt and failure share one callback per event. The SDK delivers the batch’s final outcome after its queued retry notifications finish.
+
+Keep the client alive so the background timer can retry. Resubmitting the event can duplicate delivery. A terminal HTTP rejection produces one final `Terminal` report per event. Exhausting either retry budget produces one final `RetryExhausted` report per event. Successful recovery raises `Succeeded`.
 
 `Dispose()` stops the timer and cancels the flush loop. An in-flight send can finish. Disposal does not drain queued events or emit a final report for each retained event.
