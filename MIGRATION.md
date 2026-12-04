@@ -1,6 +1,6 @@
 # Migrating from RudderStack .NET SDK 2.x to 3.0
 
-RudderStack .NET SDK `v3.0.0` requires an explicit data plane URL, enriches failed-send exceptions with the HTTP status code, status text, and server or transport reason, and bounds `Flush()` to one retry cycle when delivery fails.
+RudderStack .NET SDK `v3.0.0` requires an explicit data plane URL, enriches failed-send exceptions with the HTTP status code, status text, and server or transport reason, and limits the SDK wait in a queued `Flush()` to 45 seconds.
 
 For general usage, see [README.md](./README.md).
 
@@ -51,6 +51,20 @@ var client = new RudderClient(
 services.AddAnalytics("YOUR_WRITE_KEY", "https://your-dataplane-url.example");
 ```
 
+### Dependency injection with a configuration callback
+
+The separate `Analytics.Extensions.Microsoft.DependencyInjection` package exposes its extension method in the `RudderStack` namespace. Pass the data plane URL before the callback when upgrading.
+
+```csharp
+using RudderStack;
+
+// 2.x
+services.AddAnalytics(writeKey, config => config.SetTimeout(timeout));
+
+// 3.0
+services.AddAnalytics(writeKey, dataPlaneUrl, config => config.SetTimeout(timeout));
+```
+
 ---
 
 ## 2. Failed-Send Reporting (`Failed` Event & `APIException`)
@@ -59,10 +73,15 @@ Subscribe to `client.Failed` to inspect delivery failures. The SDK never exits t
 
 In 3.0, `APIException` includes structured properties alongside `Code` and a formatted `Message`:
 
-- `StatusCode` (`int`): HTTP status code (or `0` for network/timeout transport failures).
-- `StatusText` (`string`): HTTP status reason phrase (for example, `Unauthorized`).
-- `Reason` (`string`): server reason extracted from JSON (`error` / `message`) or raw response text, or the transport exception message when unreachable.
-- `InnerException`: underlying transport exception when the failure occurred before receiving an HTTP response.
+| Property | Meaning |
+| --- | --- |
+| `Kind` / `IsFinal` | `Retrying` and `false` mean the client retains the event. `Terminal` and `RetryExhausted` are final. Only final failures increment `Statistics.Failed`. |
+| `StatusCode` / `StatusText` | HTTP status and reason phrase for the latest failed attempt. A failure before headers has code `0` and empty text. |
+| `ServerMessage` | Detail from the first 64 KiB of the response body. The SDK uses the first nonblank JSON `error` or `message` value, then falls back to the response text. An empty or unreadable body can leave this field empty. |
+| `Reason` | Server detail for an HTTP response. Before headers, the transport exception supplies the reason when available. |
+| `InnerException` | Local transport or body-read exception when available. On .NET Framework 3.5, the transport can also supply a `WebException` for a received HTTP error. |
+| `RetryReason` | Machine-readable classification, such as `server-408`, `client-timeout`, or `invalid-write-key`. |
+| `Attempts` / `Elapsed` | Total HTTP attempts started and elapsed time since the first attempt, including time between flushes. |
 
 ```csharp
 using RudderStack;
@@ -73,7 +92,7 @@ client.Failed += (action, exception) =>
     if (exception is APIException apiEx)
     {
         Console.Error.WriteLine(
-            $"Failed to send {action.MessageId}: {apiEx.StatusCode} {apiEx.StatusText} - {apiEx.Reason}"
+            $"{action.MessageId} {apiEx.Kind} after {apiEx.Attempts} attempts: {apiEx.StatusCode} {apiEx.Reason}"
         );
     }
 };
@@ -83,9 +102,14 @@ client.Failed += (action, exception) =>
 
 ## 3. Bounded `Flush()` Behavior
 
-- In asynchronous mode (`async: true`, the default), each foreground `Flush()` / `FlushAsync()` shares a single 45-second deadline across active HTTP requests, response body reads, retry delays, and worker waits (staying under one minute).
-- Each HTTP attempt has one time limit: the request timeout (`RudderConfig.SetTimeout`), or the remaining cycle time when that is shorter. The limit covers the wait for headers and the response body read. The SDK classifies a failure from the status that arrives with the headers, so a slow or stalled body does not change a `401` into a retry, and a `2xx` is not sent again.
-- Each batch has its own retry counter, so concurrent flushes do not use up each other's retries.
-- When a batch hits a retryable failure (`429`, `5xx`, or transport timeout/error) and exhausts the flush cycle, `Flush()` / `FlushAsync()` reports the failure through `Failed`, retains that batch in the retry queue, and returns control so the background flush timer retries it while fresh queued batches still get a turn on subsequent timer ticks.
-- Permanent HTTP failures (such as `400` or `401`) are reported through `Failed` and are not re-queued; remaining queued batches continue on the background flush timer.
-- Even when attempted batches succeed, a foreground `Flush()` can return with remaining events still queued if the 45-second foreground deadline expires. Keep the client alive (do not dispose it immediately) if you want the asynchronous background timer to drain remaining queued or retained batches.
+In queued mode (`async: true`, the default), `Flush()` and `FlushAsync()` share a single 45-second wait across batches, requests, retry delays, and workers. A flush can return earlier when delivery completes or all pending retries are due at or after its deadline. Application event handlers run inline. Time spent in application code can extend the call.
+
+The first delivery attempt starts a separate elapsed-time budget for the batch. The default is five minutes and at most ten HTTP attempts, including the first. For example, `SetMaxRetryTime(TimeSpan.FromMinutes(2))` allows two minutes across foreground and background attempts. Each queued flush still has its own 45-second wait. In direct mode (`async: false`), `SetMaxRetryTime` controls the existing backoff limit and there is no retry queue.
+
+Transport failures, HTTP `408`, `429`, and `5xx` responses can retry with the same event IDs. A valid `Retry-After` value in seconds sets a minimum delay. The request timeout and remaining delivery budgets limit each attempt, including the error-body read. A received `2xx` completes delivery. A stalled error body preserves the HTTP status when the runtime exposes the headers.
+
+On `HttpClient` targets, the SDK requests response headers first and reads up to 64 KiB from the error stream. On .NET Framework 3.5, it reads the same prefix through `HttpWebRequest`. Some Mono versions buffer an error response before exposing its headers. The SDK disables that buffering when the runtime supports it. If the runtime withholds the status until a read fails, the SDK can report only the transport failure.
+
+If a flush returns with a failed attempt still pending, `Failed` reports `Kind == DeliveryFailureKind.Retrying` and `IsFinal == false`. Keep the client alive so the background timer can retry. Resubmitting the event can duplicate delivery. A terminal HTTP rejection produces one final `Terminal` report per event. Exhausting either retry budget produces one final `RetryExhausted` report per event. Successful recovery raises `Succeeded`.
+
+`Dispose()` stops the timer and cancels the flush loop. An in-flight send can finish. Disposal does not drain queued events or emit a final report for each retained event.
