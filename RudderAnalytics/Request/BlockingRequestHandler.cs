@@ -742,7 +742,11 @@ namespace RudderStack.Request
 
         private static async Task<string> ReadDiagnosticPrefix(HttpContent content, CancellationToken token)
         {
+#if NET5_0_OR_GREATER
+            var stream = await content.ReadAsStreamAsync(token).ConfigureAwait(false);
+#else
             var stream = await content.ReadAsStreamAsync().ConfigureAwait(false);
+#endif
             using (var body = new MemoryStream())
             {
                 var buffer = new byte[4096];
