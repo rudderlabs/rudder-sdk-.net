@@ -8,12 +8,12 @@ namespace RudderStack.Extensions
     public static class ServiceCollectionExtension
     {
 #if NETSTANDARD2_0 || NET461 || NET5_0
-        public static void AddAnalytics(this IServiceCollection services, string writeKey, string dataPlaneUrl)
+        public static IServiceCollection AddAnalytics(this IServiceCollection services, string writeKey, string dataPlaneUrl)
         {
-            AddAnalytics(services, writeKey, new RudderConfig(dataPlaneUrl));
+            return AddAnalytics(services, writeKey, new RudderConfig(dataPlaneUrl));
         }
 
-        public static void AddAnalytics(this IServiceCollection services, string writeKey, RudderConfig config)
+        public static IServiceCollection AddAnalytics(this IServiceCollection services, string writeKey, RudderConfig config)
         {
             if (config == null)
             {
@@ -22,6 +22,7 @@ namespace RudderStack.Extensions
 
             var client = new RudderClient(writeKey, config);
             services.AddSingleton<IRudderAnalyticsClient>(client);
+            return services;
         }
 #endif
     }
