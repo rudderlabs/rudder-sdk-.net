@@ -42,7 +42,7 @@ The Gzip feature is enabled by default in the .NET SDK from version `2.0.0`. Ref
 
 ## Initialize the ```Client```
 
-`dataPlaneUrl` is required (there is no default host). Initializing without a valid `dataPlaneUrl` throws `ArgumentException`.
+`dataPlaneUrl` is required (there is no default host). Code that omits it does not compile. A `string` URL value that is `null`, blank, or not a valid `http://` or `https://` URL throws `ArgumentException` at setup.
 
 ```csharp
 using RudderStack;

@@ -10,7 +10,7 @@ dotnet add package RudderAnalytics
 
 ## Initialize the client
 
-Use the write key and data plane URL from your RudderStack dashboard. `dataPlaneUrl` is required (there is no default host); missing or blank values throw `ArgumentException`.
+Use the write key and data plane URL from your RudderStack dashboard. `dataPlaneUrl` is required (there is no default host). Code that omits it does not compile. A `string` URL value that is `null`, blank, or not a valid `http://` or `https://` URL throws `ArgumentException` at setup.
 
 ```csharp
 using RudderStack;
