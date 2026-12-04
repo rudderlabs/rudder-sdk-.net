@@ -263,6 +263,9 @@ namespace RudderStack.Request
         private readonly Backo _backo;
         private readonly Dictionary<Batch, RetryState> _pending = new Dictionary<Batch, RetryState>();
 
+        // One dispatcher per client. Overlapping flushes share the notification for the same attempt.
+        private Task _lastNotification;
+
         private sealed class RetryState
         {
             internal readonly Stopwatch Age = new Stopwatch();
@@ -271,6 +274,9 @@ namespace RudderStack.Request
             internal int Attempts;
             internal long NextAttemptMillis;
             internal AttemptResult LastFailure;
+            internal AttemptResult ReportedFailure;
+            internal int ReportedAttempts;
+            internal Task Notification;
 
             internal RetryState(Backo backoff, long lifetimeMillis)
             {
@@ -412,24 +418,51 @@ namespace RudderStack.Request
             }
         }
 
-        public void ReportPendingFailures()
+        public void QueuePendingFailures()
         {
-            List<Batch> batches;
             lock (_pending)
             {
-                batches = new List<Batch>(_pending.Keys);
-            }
-            foreach (var batch in batches)
-            {
-                APIException failure;
-                lock (_pending)
+                foreach (var entry in _pending)
                 {
-                    RetryState state;
-                    if (!_pending.TryGetValue(batch, out state) || state.LastFailure == null) continue;
-                    failure = state.Describe(DeliveryFailureKind.Retrying);
+                    var batch = entry.Key;
+                    var state = entry.Value;
+                    if (state.LastFailure == null) continue;
+                    if (state.Notification != null && !state.Notification.IsCompleted &&
+                        state.ReportedFailure == state.LastFailure && state.ReportedAttempts == state.Attempts) continue;
+
+                    var failure = state.Describe(DeliveryFailureKind.Retrying);
+                    Action report = () =>
+                    {
+                        try
+                        {
+                            Fail(batch, failure, (long)failure.Elapsed.TotalMilliseconds);
+                        }
+                        catch (System.Exception)
+                        {
+                            // Even a throwing application log handler must not break the notification chain.
+                        }
+                    };
+                    state.ReportedFailure = state.LastFailure;
+                    state.ReportedAttempts = state.Attempts;
+                    _lastNotification = _lastNotification == null || _lastNotification.IsCompleted
+                        ? Task.Factory.StartNew(report, CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default)
+                        : _lastNotification.ContinueWith(_ => report(), TaskScheduler.Default);
+                    state.Notification = _lastNotification;
                 }
-                Fail(batch, failure, (long)failure.Elapsed.TotalMilliseconds);
             }
+        }
+
+        private async Task FinishPending(Batch batch, RetryState state)
+        {
+            Task notification;
+            lock (_pending)
+            {
+                _pending.Remove(batch);
+                state.Age.Stop();
+                notification = state.Notification;
+            }
+            // Only the delivery worker waits. Its slot bounds final outcomes behind a blocked handler.
+            if (notification != null) await notification.ConfigureAwait(false);
         }
 
         private async Task<BatchRequestOutcome> Send(Batch batch, TimeSpan? deadlineBudget, bool queued)
@@ -543,7 +576,7 @@ namespace RudderStack.Request
 #endif
                     if (result.Accepted)
                     {
-                        lock (_pending) { _pending.Remove(batch); }
+                        await FinishPending(batch, state).ConfigureAwait(false);
                         Succeed(batch, state.Age.ElapsedMilliseconds);
                         return BatchRequestOutcome.Succeeded;
                     }
@@ -566,14 +599,14 @@ namespace RudderStack.Request
                     }
                 }
 
-                lock (_pending) { _pending.Remove(batch); }
+                await FinishPending(batch, state).ConfigureAwait(false);
                 var kind = state.LastFailure.Retryable ? DeliveryFailureKind.RetryExhausted : DeliveryFailureKind.Terminal;
                 Fail(batch, state.Describe(kind), state.Age.ElapsedMilliseconds);
                 return BatchRequestOutcome.PermanentFailure;
             }
             catch (System.Exception e)
             {
-                lock (_pending) { _pending.Remove(batch); }
+                await FinishPending(batch, state).ConfigureAwait(false);
                 Fail(batch, e, state.Age.ElapsedMilliseconds);
                 return BatchRequestOutcome.PermanentFailure;
             }

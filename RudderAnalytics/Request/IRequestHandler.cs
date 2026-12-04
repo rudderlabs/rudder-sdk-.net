@@ -18,7 +18,7 @@ namespace RudderStack.Request
 
     internal interface IOutcomeRequestHandler : IRequestHandler
     {
-        void ReportPendingFailures();
+        void QueuePendingFailures();
         bool CanRetryBefore(Batch batch, int remainingMillis);
         Task<BatchRequestOutcome> MakeRequestWithOutcome(Batch batch, TimeSpan? deadlineBudget);
     }
