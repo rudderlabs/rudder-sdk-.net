@@ -28,6 +28,7 @@ namespace RudderStack.Test.Request
             private readonly ManualResetEvent _stop = new ManualResetEvent(false);
             private readonly List<TcpClient> _sockets = new List<TcpClient>();
             private int _requests;
+            internal readonly List<string> AuthorizationHeaders = new List<string>();
 
             // trickleIntervalMillis > 0 sends the declared body one byte at a time at that interval.
             public LoopbackServer(string statusLine, int headerDelayMillis, bool sendBody, int trickleIntervalMillis = 0, string body = "{\"ok\":true}")
@@ -88,6 +89,16 @@ namespace RudderStack.Test.Request
                             return;
                         }
                         received.Append(Encoding.ASCII.GetString(buffer, 0, read));
+                    }
+                    var headers = received.ToString().Split(new[] { "\r\n" }, StringSplitOptions.None);
+                    lock (AuthorizationHeaders)
+                    {
+                        foreach (var header in headers)
+                        {
+                            if (header.Length == 0) break;
+                            if (header.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
+                                AuthorizationHeaders.Add(header.Substring("Authorization:".Length).Trim());
+                        }
                     }
                     Interlocked.Increment(ref _requests);
                     if (_statusLine == null || _stop.WaitOne(_headerDelayMillis))
@@ -196,6 +207,20 @@ namespace RudderStack.Test.Request
                 Assert.IsEmpty(captured.Reason);
                 Assert.AreEqual(1, server.Requests, "A permanent 401 must not be retried.");
                 client.Dispose();
+            }
+        }
+
+        [Test]
+        public void SendsOneBasicAuthorizationHeaderPerRequest()
+        {
+            using (var server = new LoopbackServer("HTTP/1.1 200 OK", 0, true))
+            using (var client = new RudderClient("key", new RudderConfig(server.Url, async: false)))
+            {
+                client.Track("user", "first");
+                client.Track("user", "second");
+                var auth = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("key:"));
+                CollectionAssert.AreEqual(new[] { auth, auth }, server.AuthorizationHeaders);
+                Assert.AreEqual(2, client.Statistics.Succeeded);
             }
         }
 
