@@ -1,11 +1,14 @@
 using Moq;
 using NUnit.Framework;
 using RudderStack;
+using RudderStack.Exception;
+using RudderStack.Flush;
 using RudderStack.Model;
 using RudderStack.Request;
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Threading;
 
 namespace RudderStack.Test.Request
 {
@@ -32,6 +35,46 @@ namespace RudderStack.Test.Request
             _handler = new BlockingRequestHandler(_client, new TimeSpan(0, 0, 10), _mockHttpClient.Object, new Backo(max: 500, jitter: 0));
         }
 
+
+        [Test]
+        public void FlushReturnsWhileRetryHandlerIsBlocked()
+        {
+            ClientThrowWebException(HttpStatusCode.ServiceUnavailable);
+            var handler = new BlockingRequestHandler(_client, TimeSpan.FromSeconds(5),
+                _mockHttpClient.Object, new Backo(min: 5000, max: 5000, jitter: 0));
+            using (var flush = new AsyncIntervalFlushHandler(new SimpleBatchFactory("key"), handler,
+                100, 1, 60000, 1, flushWaitTimeoutMillis: 100))
+            using (var entered = new ManualResetEvent(false))
+            using (var release = new ManualResetEvent(false))
+            using (var finished = new ManualResetEvent(false))
+            {
+                APIException captured = null;
+                _client.Failed += (action, ex) =>
+                {
+                    captured = (APIException)ex;
+                    entered.Set();
+                    release.WaitOne();
+                    finished.Set();
+                };
+                flush.Process(new Track("user", "event", null, null)).GetAwaiter().GetResult();
+                var caller = new Thread(flush.Flush);
+                caller.Start();
+                try
+                {
+                    Assert.IsTrue(entered.WaitOne(3000));
+                    Assert.IsTrue(caller.Join(1000), "Flush waited for the blocked handler");
+                    Assert.AreEqual(DeliveryFailureKind.Retrying, captured.Kind);
+                    Assert.IsFalse(captured.IsFinal);
+                    Assert.AreEqual(0, _client.Statistics.Failed);
+                }
+                finally
+                {
+                    release.Set();
+                    caller.Join(3000);
+                    finished.WaitOne(3000);
+                }
+            }
+        }
 
         [Test]
         public void RequestIncludesRequiredHeaders()

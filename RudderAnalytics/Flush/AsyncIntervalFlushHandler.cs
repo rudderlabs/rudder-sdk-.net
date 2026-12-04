@@ -191,7 +191,7 @@ namespace RudderStack.Flush
                 });
                 await completed.Task.ConfigureAwait(false);
             }
-            (_requestHandler as IOutcomeRequestHandler)?.ReportPendingFailures();
+            (_requestHandler as IOutcomeRequestHandler)?.QueuePendingFailures();
         }
 
         private bool HasWorkBefore(int remainingMillis)
