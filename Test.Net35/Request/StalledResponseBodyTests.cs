@@ -1,0 +1,205 @@
+using NUnit.Framework;
+using RudderStack.Exception;
+using RudderStack.Model;
+using RudderStack.Request;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+namespace RudderStack.Test.Request
+{
+    // Real loopback server: sends the status line and headers, then either stalls the declared
+    // body or completes it after a delay. The SDK must classify from the received status.
+    [TestFixture]
+    public class StalledResponseBodyTests
+    {
+        private sealed class LoopbackServer : IDisposable
+        {
+            private readonly TcpListener _listener;
+            private readonly string _statusLine;
+            private readonly int _headerDelayMillis;
+            private readonly bool _sendBody;
+            private int _requests;
+
+            public LoopbackServer(string statusLine, int headerDelayMillis, bool sendBody)
+            {
+                _statusLine = statusLine;
+                _headerDelayMillis = headerDelayMillis;
+                _sendBody = sendBody;
+                _listener = new TcpListener(IPAddress.Loopback, 0);
+                _listener.Start();
+                new Thread(AcceptLoop) { IsBackground = true }.Start();
+            }
+
+            public string Url
+            {
+                get { return "http://127.0.0.1:" + ((IPEndPoint)_listener.LocalEndpoint).Port; }
+            }
+
+            public int Requests
+            {
+                get { return Thread.VolatileRead(ref _requests); }
+            }
+
+            private void AcceptLoop()
+            {
+                while (true)
+                {
+                    TcpClient socket;
+                    try
+                    {
+                        socket = _listener.AcceptTcpClient();
+                    }
+                    catch
+                    {
+                        return;
+                    }
+                    new Thread(() => Serve(socket)) { IsBackground = true }.Start();
+                }
+            }
+
+            private void Serve(TcpClient socket)
+            {
+                try
+                {
+                    var stream = socket.GetStream();
+                    var buffer = new byte[8192];
+                    var received = new StringBuilder();
+                    while (received.ToString().IndexOf("\r\n\r\n", StringComparison.Ordinal) < 0)
+                    {
+                        int read = stream.Read(buffer, 0, buffer.Length);
+                        if (read == 0)
+                        {
+                            return;
+                        }
+                        received.Append(Encoding.ASCII.GetString(buffer, 0, read));
+                    }
+                    Interlocked.Increment(ref _requests);
+                    if (_statusLine == null)
+                    {
+                        Thread.Sleep(Timeout.Infinite);
+                    }
+                    Thread.Sleep(_headerDelayMillis);
+                    const string body = "{\"ok\":true}";
+                    var head = Encoding.ASCII.GetBytes(_statusLine + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                        (_sendBody ? body.Length : 64) + "\r\nConnection: close\r\n\r\n");
+                    stream.Write(head, 0, head.Length);
+                    stream.Flush();
+                    if (_sendBody)
+                    {
+                        var bytes = Encoding.ASCII.GetBytes(body);
+                        stream.Write(bytes, 0, bytes.Length);
+                        stream.Flush();
+                        socket.Close();
+                        return;
+                    }
+                    Thread.Sleep(Timeout.Infinite);
+                }
+                catch
+                {
+                    // Client aborted the connection.
+                }
+            }
+
+            public void Dispose()
+            {
+                _listener.Stop();
+            }
+        }
+
+        private static RudderClient NewClient(string url)
+        {
+            return new RudderClient("key", new RudderConfig(url).SetTimeout(TimeSpan.FromSeconds(2)));
+        }
+
+        [Test]
+        public void StalledSuccessBodyIsAcceptedOnce()
+        {
+            using (var server = new LoopbackServer("HTTP/1.1 200 OK", 0, false))
+            {
+                var client = NewClient(server.Url);
+                System.Exception failure = null;
+                client.Failed += (action, ex) => failure = ex;
+
+                client.Track("user-1", "StalledSuccessBody");
+                var watch = Stopwatch.StartNew();
+                client.Flush();
+                watch.Stop();
+
+                Assert.Less(watch.ElapsedMilliseconds, 15000);
+                Assert.IsNull(failure);
+                Assert.AreEqual(1, client.Statistics.Succeeded);
+                Assert.AreEqual(1, server.Requests, "An accepted batch must not be sent again.");
+                client.Dispose();
+            }
+        }
+
+        // Mono's HttpWebRequest reads the whole 4xx body before it reports the status, so a stalled
+        // error body can only end as a timeout there. .NET Framework reports the status first.
+        [Test]
+        [Platform(Exclude = "Mono")]
+        public void StalledUnauthorizedBodyStaysPermanent()
+        {
+            using (var server = new LoopbackServer("HTTP/1.1 401 Unauthorized", 0, false))
+            {
+                var client = NewClient(server.Url);
+                APIException captured = null;
+                client.Failed += (action, ex) => captured = ex as APIException;
+
+                client.Track("user-1", "StalledUnauthorizedBody");
+                var watch = Stopwatch.StartNew();
+                client.Flush();
+                watch.Stop();
+
+                Assert.Less(watch.ElapsedMilliseconds, 15000);
+                Assert.IsNotNull(captured);
+                Assert.AreEqual(401, captured.StatusCode);
+                Assert.AreEqual(1, server.Requests, "A permanent 401 must not be retried.");
+                client.Dispose();
+            }
+        }
+
+        [Test]
+        public void ConcurrentAttemptsEachKeepTheirOwnDeadline()
+        {
+            // The server never sends headers. The 10s request timeout is longer than the 1.5s cycle budget,
+            // so only each attempt's own abort timer can end it on time.
+            using (var server = new LoopbackServer(null, 0, false))
+            {
+                var client = new RudderClient("key", new RudderConfig(server.Url));
+                var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(10), (IHttpClient)null, new Backo(max: 500, jitter: 0), 1500);
+                var elapsed = new long[2];
+                var outcomes = new BatchRequestOutcome[2];
+                var workers = new Thread[2];
+                for (var i = 0; i < 2; i++)
+                {
+                    var index = i;
+                    workers[i] = new Thread(() =>
+                    {
+                        var batch = new Batch("key", new List<BaseAction> { new Track("user-1", "Worker" + index, null, null) });
+                        var watch = Stopwatch.StartNew();
+                        outcomes[index] = handler.MakeRequestWithOutcome(batch, null).GetAwaiter().GetResult();
+                        elapsed[index] = watch.ElapsedMilliseconds;
+                    });
+                }
+
+                workers[0].Start();
+                Thread.Sleep(150);
+                workers[1].Start();
+                workers[0].Join();
+                workers[1].Join();
+
+                for (var i = 0; i < 2; i++)
+                {
+                    Assert.AreEqual(BatchRequestOutcome.RetryableFailure, outcomes[i]);
+                    Assert.Less(elapsed[i], 5000, "Attempt " + i + " must end at its own cycle deadline.");
+                }
+                client.Dispose();
+            }
+        }
+    }
+}

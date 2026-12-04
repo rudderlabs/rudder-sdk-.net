@@ -30,8 +30,37 @@ namespace RudderStack.Request
     internal class HttpClient : WebClient, IHttpClient
     {
         private WebRequest _activeRequest;
+        private readonly object _responseLock = new object();
+        private int _responseStatusCode;
+        private string _responseStatusText;
 
         public TimeSpan Timeout { get; set; }
+
+        /// <summary>
+        /// Forgets the status captured by an earlier request on this client.
+        /// </summary>
+        public void ResetCapturedResponse()
+        {
+            lock (_responseLock)
+            {
+                _responseStatusCode = 0;
+                _responseStatusText = null;
+            }
+        }
+
+        /// <summary>
+        /// Returns the HTTP status that arrived with the response headers, before WebClient read the body.
+        /// A later body read failure or abort does not change this status.
+        /// </summary>
+        public bool TryGetCapturedResponse(out int statusCode, out string statusText)
+        {
+            lock (_responseLock)
+            {
+                statusCode = _responseStatusCode;
+                statusText = _responseStatusText ?? string.Empty;
+                return statusCode != 0;
+            }
+        }
 
         public void AbortActiveRequest()
         {
@@ -59,9 +88,56 @@ namespace RudderStack.Request
             WebRequest w = base.GetWebRequest(address);
             var timeoutMillis = Convert.ToInt32(Timeout.TotalMilliseconds);
             if (timeoutMillis > 0)
+            {
                 w.Timeout = timeoutMillis;
+                var httpRequest = w as HttpWebRequest;
+                if (httpRequest != null)
+                {
+                    // Bound each response-body read as well, not only the wait for headers.
+                    httpRequest.ReadWriteTimeout = timeoutMillis;
+                }
+            }
             Interlocked.Exchange(ref _activeRequest, w);
             return w;
+        }
+
+        protected override WebResponse GetWebResponse(WebRequest request)
+        {
+            try
+            {
+                var response = base.GetWebResponse(request);
+                CaptureResponse(response);
+                return response;
+            }
+            catch (WebException ex)
+            {
+                CaptureResponse(ex.Response);
+                throw;
+            }
+        }
+
+        private void CaptureResponse(WebResponse response)
+        {
+            var httpResponse = response as HttpWebResponse;
+            if (httpResponse == null)
+            {
+                return;
+            }
+
+            try
+            {
+                var statusCode = (int)httpResponse.StatusCode;
+                var statusText = httpResponse.StatusDescription;
+                lock (_responseLock)
+                {
+                    _responseStatusCode = statusCode;
+                    _responseStatusText = string.IsNullOrEmpty(statusText) ? httpResponse.StatusCode.ToString() : statusText;
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // The response was closed before its status could be read.
+            }
         }
     }
 #else
@@ -113,6 +189,12 @@ namespace RudderStack.Request
 
 #if NET35
         private readonly IHttpClient _httpClient;
+
+        /// <summary>
+        /// True when this handler created its own WebClient. WebClient allows one request at a time,
+        /// so the handler then gives every attempt its own client, request and abort timer.
+        /// </summary>
+        private readonly bool _ownsHttpClient;
 #else
         private readonly HttpClient _httpClient;
 #endif
@@ -147,6 +229,7 @@ namespace RudderStack.Request
             }
             // Create HttpClient instance in .Net 3.5
 #if NET35
+            _ownsHttpClient = httpClient == null;
             if (httpClient == null)
                 _httpClient = new HttpClient { Timeout = Timeout };
 #else
@@ -198,8 +281,12 @@ namespace RudderStack.Request
 
                 // Basic Authentication
 #if NET35
-                _httpClient.Headers.Set("Authorization", "Basic " + BasicAuthHeader(batch.WriteKey, string.Empty));
-                _httpClient.Headers.Set("Content-Type", "application/json; charset=utf-8");
+                string authorization = "Basic " + BasicAuthHeader(batch.WriteKey, string.Empty);
+                if (!_ownsHttpClient)
+                {
+                    _httpClient.Headers.Set("Authorization", authorization);
+                    _httpClient.Headers.Set("Content-Type", "application/json; charset=utf-8");
+                }
 #else
                 _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", BasicAuthHeader(batch.WriteKey, string.Empty));
 #endif
@@ -210,7 +297,10 @@ namespace RudderStack.Request
                 if (_client.Config.Gzip)
                 {
 #if NET35
-                     _httpClient.Headers.Set(HttpRequestHeader.ContentEncoding, "gzip");
+                    if (!_ownsHttpClient)
+                    {
+                        _httpClient.Headers.Set(HttpRequestHeader.ContentEncoding, "gzip");
+                    }
 #else
                     // _httpClient.DefaultRequestHeaders.Add("Content-Encoding", "gzip");
 #endif
@@ -263,7 +353,11 @@ namespace RudderStack.Request
                     int attemptBudgetMillis = (int)Math.Max(1L, Math.Min(int.MaxValue, remainingBeforeAttempt));
 #if NET35
                     watch.Start();
-                    HttpClient net35Client = _httpClient as HttpClient;
+                    // Each attempt owns its client, request and abort timer, so a concurrent flush on another
+                    // worker can neither hit WebClient's concurrent-I/O error nor clear this attempt's deadline.
+                    HttpClient ownedAttemptClient = _ownsHttpClient ? CreateAttemptClient(authorization, _client.Config.Gzip) : null;
+                    IHttpClient attemptClient = ownedAttemptClient ?? _httpClient;
+                    HttpClient net35Client = attemptClient as HttpClient;
                     TimeSpan previousTimeout = net35Client != null ? net35Client.Timeout : Timeout;
                     if (net35Client != null)
                     {
@@ -271,6 +365,7 @@ namespace RudderStack.Request
                             ? Math.Min(Timeout.TotalMilliseconds, attemptBudgetMillis)
                             : attemptBudgetMillis;
                         net35Client.Timeout = TimeSpan.FromMilliseconds(Math.Max(1.0, perAttemptTimeout));
+                        net35Client.ResetCapturedResponse();
                     }
 
                     Timer abortTimer = null;
@@ -288,7 +383,7 @@ namespace RudderStack.Request
                           manually using the below statement.
                         */
                         ServicePointManager.SecurityProtocol = (SecurityProtocolType)(0xc0 | 0x300 | 0xc00);
-                        var response = Encoding.UTF8.GetString(_httpClient.UploadData(uri, "POST", requestData));
+                        var response = Encoding.UTF8.GetString(attemptClient.UploadData(uri, "POST", requestData));
                         watch.Stop();
                         Succeed(batch, watch.ElapsedMilliseconds);
                         statusCode = 200;
@@ -300,15 +395,56 @@ namespace RudderStack.Request
                         watch.Stop();
                         lastException = ex;
 
-                        var response = (HttpWebResponse)ex.Response;
+                        var response = ex.Response as HttpWebResponse;
                         responseStr = "";
-                        if (response != null && response.GetResponseStream() != null)
+
+                        // Classify from the status that arrived with the headers. WebClient may abort the request
+                        // or lose ex.Response when the body read fails, which would otherwise look like status 0.
+                        int capturedStatusCode;
+                        string capturedStatusText;
+                        if (net35Client != null && net35Client.TryGetCapturedResponse(out capturedStatusCode, out capturedStatusText))
+                        {
+                            statusCode = capturedStatusCode;
+                            statusText = capturedStatusText;
+                        }
+                        else
+                        {
+                            statusCode = 0;
+                            statusText = string.Empty;
+                            if (response != null)
+                            {
+                                try
+                                {
+                                    statusCode = (int)response.StatusCode;
+                                    statusText = response.StatusDescription ?? response.StatusCode.ToString();
+                                }
+                                catch (ObjectDisposedException)
+                                {
+                                    // The response was closed with the aborted request.
+                                }
+                            }
+                        }
+
+                        if (statusCode >= 200 && statusCode < 300)
+                        {
+                            // The server accepted the batch; only reading the success body failed. Do not send it again.
+                            lastException = null;
+                            Succeed(batch, watch.ElapsedMilliseconds);
+                            succeeded = true;
+                            break;
+                        }
+
+                        if (response != null)
                         {
                             try
                             {
-                                using (var reader = new System.IO.StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                                var stream = response.GetResponseStream();
+                                if (stream != null)
                                 {
-                                    responseStr = reader.ReadToEnd();
+                                    using (var reader = new System.IO.StreamReader(stream, Encoding.UTF8))
+                                    {
+                                        responseStr = reader.ReadToEnd();
+                                    }
                                 }
                             }
                             catch
@@ -316,8 +452,6 @@ namespace RudderStack.Request
                                 // Preserve HTTP status if response body stream was aborted.
                             }
                         }
-                        statusCode = (response != null) ? (int)response.StatusCode : 0;
-                        statusText = (response != null) ? (response.StatusDescription ?? response.StatusCode.ToString()) : string.Empty;
                         if ((statusCode >= 500 && statusCode <= 600) || statusCode == 429 || statusCode == 0)
                         {
                             retryableFailure = true;
@@ -363,8 +497,12 @@ namespace RudderStack.Request
                         if (net35Client != null)
                         {
                             net35Client.ClearActiveRequest();
-                            net35Client.Timeout = previousTimeout;
+                            if (ownedAttemptClient == null)
+                            {
+                                net35Client.Timeout = previousTimeout;
+                            }
                         }
+                        ownedAttemptClient?.Dispose();
                     }
 
 #else
@@ -410,9 +548,24 @@ namespace RudderStack.Request
                             {
                                 try
                                 {
-                                    using (attemptCts.Token.Register(() => response.Dispose()))
+                                    // Bound the error-body read by both the request timeout and the remaining cycle budget.
+                                    // Disposing the response does not always end a pending read promptly, so race it with a timer.
+                                    long bodyBudgetMillis = BodyReadBudgetMillis(maxCycleMillis - cycleWatch.ElapsedMilliseconds);
+                                    var readTask = response.Content.ReadAsStringAsync();
+                                    using (var bodyTimerCts = new CancellationTokenSource())
                                     {
-                                        responseStr = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                        var bodyTimer = Task.Delay(TimeSpan.FromMilliseconds(bodyBudgetMillis), bodyTimerCts.Token);
+                                        var completed = await Task.WhenAny(readTask, bodyTimer).ConfigureAwait(false);
+                                        bodyTimerCts.Cancel();
+                                        if (completed == readTask)
+                                        {
+                                            responseStr = await readTask.ConfigureAwait(false);
+                                        }
+                                        else
+                                        {
+                                            ObserveFault(readTask);
+                                            lastException = new TimeoutException("Timed out after " + bodyBudgetMillis + " ms while reading the response body.");
+                                        }
                                     }
                                 }
                                 catch (System.Exception bodyEx)
@@ -538,6 +691,40 @@ namespace RudderStack.Request
                 return BatchRequestOutcome.PermanentFailure;
             }
         }
+
+#if NET35
+        private HttpClient CreateAttemptClient(string authorization, bool gzip)
+        {
+            var attemptClient = new HttpClient { Timeout = Timeout };
+            if (!string.IsNullOrEmpty(_client.Config.Proxy))
+            {
+                attemptClient.Proxy = new WebProxy(_client.Config.Proxy);
+            }
+            attemptClient.Headers.Set("User-Agent", _client.Config.UserAgent);
+            attemptClient.Headers.Set("Authorization", authorization);
+            attemptClient.Headers.Set("Content-Type", "application/json; charset=utf-8");
+            if (gzip)
+            {
+                attemptClient.Headers.Set(HttpRequestHeader.ContentEncoding, "gzip");
+            }
+            return attemptClient;
+        }
+#else
+        private long BodyReadBudgetMillis(long remainingCycleMillis)
+        {
+            long budget = remainingCycleMillis;
+            if (Timeout > TimeSpan.Zero && Timeout != System.Threading.Timeout.InfiniteTimeSpan)
+            {
+                budget = Math.Min(budget, (long)Timeout.TotalMilliseconds);
+            }
+            return Math.Max(1L, Math.Min(int.MaxValue, budget));
+        }
+
+        private static void ObserveFault(Task task)
+        {
+            task.ContinueWith(t => { var ignored = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+        }
+#endif
 
         private void Fail(Batch batch, System.Exception e, long duration)
         {
