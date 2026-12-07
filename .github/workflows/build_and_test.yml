@@ -64,6 +64,8 @@ jobs:
 
     - name: Build sample apps
       run: |
+        dotnet new globaljson --sdk-version 8.0.100 --roll-forward latestFeature
+        dotnet --version
         dotnet build Samples/Sloth.Basic/Sloth.Basic.csproj --configuration Release
         dotnet build Samples/Sloth.Enterprise/Sloth.Enterprise.csproj --configuration Release
 
