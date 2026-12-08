@@ -43,6 +43,32 @@ jobs:
     - name: Build
       run: dotnet build RudderAnalytics/RudderAnalytics.csproj --configuration Release --no-restore
 
+  build_samples:
+    name: Build Sample Apps
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@fa2e9d605c4eeb9fcad4c99c224cee0c6c7f3594 # v2.16.0
+      with:
+        egress-policy: audit
+
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      with:
+        persist-credentials: false
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+      with:
+        dotnet-version: 8.0.x
+
+    - name: Build sample apps
+      run: |
+        dotnet new globaljson --sdk-version 8.0.100 --roll-forward latestFeature
+        dotnet --version
+        dotnet build Samples/Sloth.Basic/Sloth.Basic.csproj --configuration Release
+        dotnet build Samples/Sloth.Enterprise/Sloth.Enterprise.csproj --configuration Release
+
   build_and_test_netcoreapp21:
     name: Build and Quality Check for .NetCoreApp2.1
     runs-on: windows-2022
