@@ -1,5 +1,12 @@
 #
 
+## [2.0.5](https://github.com/rudderlabs/rudder-sdk-.net/compare/v2.0.4...v2.0.5) (2026-12-08)
+
+
+### Miscellaneous
+
+* validate sample app builds in ci ([#69](https://github.com/rudderlabs/rudder-sdk-.net/issues/69)) ([b3c4ee6](https://github.com/rudderlabs/rudder-sdk-.net/commit/b3c4ee6291da58a86a1e83e1e90782bd0a7460cc))
+
 ## [2.0.4](https://github.com/rudderlabs/rudder-sdk-.net/compare/v2.0.3...v2.0.4) (2026-12-03)
 
 
