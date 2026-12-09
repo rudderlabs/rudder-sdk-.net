@@ -24,7 +24,7 @@ namespace RudderStack.Test
                 });
 
             RudderAnalytics.Dispose();
-            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig().SetAsync(false), _mockRequestHandler.Object);
+            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test").SetAsync(false), _mockRequestHandler.Object);
             RudderAnalytics.Initialize(client);
         }
 

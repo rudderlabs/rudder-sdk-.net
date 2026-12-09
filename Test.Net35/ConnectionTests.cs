@@ -50,7 +50,7 @@ namespace RudderStack.Test
             Stopwatch watch = new Stopwatch();
 
             // Set invalid host address and make timeout to 1s
-            var config = new RudderConfig().SetAsync(false);
+            var config = new RudderConfig("https://dataplane.test").SetAsync(false);
             config.SetHost("https://fake.rudder-server.com");
             config.SetTimeout(new TimeSpan(0, 0, 1));
             config.SetMaxRetryTime(new TimeSpan(0, 0, 10));
@@ -76,7 +76,7 @@ namespace RudderStack.Test
             Stopwatch watch = new Stopwatch();
 
             // Set invalid host address and make timeout to 1s
-            var config = new RudderConfig().SetAsync(false);
+            var config = new RudderConfig("https://dataplane.test").SetAsync(false);
             config.SetHost("https://fake.rudder-server.com");
             config.SetTimeout(new TimeSpan(0, 0, 1));
             RudderAnalytics.Initialize(Constants.WRITE_KEY, config);
@@ -106,7 +106,7 @@ namespace RudderStack.Test
                 DummyServer.RunAsync();
 
                 // Set invalid host address and make timeout to 1s
-                var config = new RudderConfig().SetAsync(false);
+                var config = new RudderConfig("https://dataplane.test").SetAsync(false);
                 config.SetHost(DummyServerUrl);
                 config.SetTimeout(new TimeSpan(0, 0, 1));
                 config.SetMaxRetryTime(new TimeSpan(0, 0, 10));
@@ -187,7 +187,7 @@ namespace RudderStack.Test
                 DummyServer.RunAsync();
 
                 // Set invalid host address and make timeout to 1s
-                var config = new RudderConfig().SetAsync(false);
+                var config = new RudderConfig("https://dataplane.test").SetAsync(false);
                 config.SetHost(DummyServerUrl);
                 config.SetTimeout(new TimeSpan(0, 0, 1));
                 RudderAnalytics.Initialize(Constants.WRITE_KEY, config);
@@ -260,7 +260,7 @@ namespace RudderStack.Test
         public void ProxyTestNet35()
         {
             // Set proxy address, like as "http://localhost:8888"
-            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig().SetAsync(false).SetProxy(""), _mockRequestHandler.Object);
+            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test").SetAsync(false).SetProxy(""), _mockRequestHandler.Object);
             RudderAnalytics.Initialize(client);
 
             Actions.Identify(RudderAnalytics.Client);
@@ -274,7 +274,7 @@ namespace RudderStack.Test
         public void GZipTestNet35()
         {
             // Set GZip/Deflate on request header
-            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig().SetAsync(false), _mockRequestHandler.Object);
+            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test").SetAsync(false), _mockRequestHandler.Object);
             RudderAnalytics.Initialize(client);
 
             Actions.Identify(RudderAnalytics.Client);
