@@ -292,6 +292,33 @@ namespace RudderStack.Test.Flush
         }
 
         [Test]
+        public async Task DisposeEndsRetainedBatchesWithFinalFailures()
+        {
+            var outcomeHandler = new Mock<IOutcomeRequestHandler>();
+            outcomeHandler
+                .Setup(r => r.MakeRequestWithOutcome(It.IsAny<Batch>(), It.IsAny<TimeSpan?>()))
+                .Returns(Task.FromResult(BatchRequestOutcome.RetryableFailure));
+
+            _handler.Dispose();
+            _handler = new AsyncIntervalFlushHandler(
+                new SimpleBatchFactory("TestKey"),
+                outcomeHandler.Object,
+                100,
+                1,
+                60000,
+                1);
+
+            var track = new Track("u1", "RetainedEvent", null, null);
+            await _handler.Process(track);
+            await _handler.FlushAsync();
+
+            _handler.Dispose();
+
+            outcomeHandler.Verify(r => r.Close(), Times.Once());
+            outcomeHandler.Verify(r => r.FailRetained(It.Is<Batch>(b => b.batch[0].MessageId == track.MessageId)), Times.Once());
+        }
+
+        [Test]
         public async Task UnrelatedOversizedFailureDoesNotStopSuccessfulFlush()
         {
             var outcomeHandler = new Mock<IOutcomeRequestHandler>();

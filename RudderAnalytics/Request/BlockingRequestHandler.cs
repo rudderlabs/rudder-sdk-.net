@@ -266,6 +266,10 @@ namespace RudderStack.Request
         // One dispatcher per client. Overlapping flushes share the notification for the same attempt.
         private Task _lastNotification;
 
+        // Set when the client is disposed. Then no retry starts and no retrying report is queued.
+        private volatile bool _closed;
+        private readonly CancellationTokenSource _closing = new CancellationTokenSource();
+
         private sealed class RetryState
         {
             internal readonly Stopwatch Age = new Stopwatch();
@@ -418,8 +422,49 @@ namespace RudderStack.Request
             }
         }
 
+        public void Close()
+        {
+            _closed = true;
+            _closing.Cancel();
+        }
+
+        public void FailRetained(Batch batch)
+        {
+            RetryState state;
+            Task notification;
+            lock (_pending)
+            {
+                if (!_pending.TryGetValue(batch, out state)) return;
+                _pending.Remove(batch);
+                state.Age.Stop();
+                notification = state.Notification;
+            }
+            var failure = state.LastFailure != null
+                ? state.Describe(DeliveryFailureKind.RetryExhausted)
+                : new APIException(0, string.Empty, "The client was disposed before the batch was sent.",
+                    new ObjectDisposedException(nameof(RudderClient)), DeliveryFailureKind.RetryExhausted,
+                    state.Attempts, state.Age.Elapsed, "client-network");
+            Action report = () =>
+            {
+                try
+                {
+                    Fail(batch, failure, (long)failure.Elapsed.TotalMilliseconds);
+                }
+                catch (System.Exception)
+                {
+                    // A throwing application log handler must not stop the other final reports.
+                }
+            };
+            // Keep the final report after a retrying report that is still queued for the same batch.
+            if (notification != null && !notification.IsCompleted)
+                notification.ContinueWith(_ => report(), TaskScheduler.Default);
+            else
+                report();
+        }
+
         public void QueuePendingFailures()
         {
+            if (_closed) return;
             lock (_pending)
             {
                 foreach (var entry in _pending)
@@ -537,7 +582,8 @@ namespace RudderStack.Request
                     long delay = Math.Max(0, state.NextAttemptMillis - state.Age.ElapsedMilliseconds);
                     if (state.Attempts > 0)
                     {
-                        if (remainingLifetime <= delay)
+                        // After Dispose(), end the batch with a final failure instead of another retry.
+                        if (_closed || remainingLifetime <= delay)
                             break;
                         if (remainingCycle <= delay)
                         {
@@ -549,7 +595,14 @@ namespace RudderStack.Request
 #if NET35
                             Thread.Sleep((int)delay);
 #else
-                            await Task.Delay((int)delay).ConfigureAwait(false);
+                            try
+                            {
+                                await Task.Delay((int)delay, _closing.Token).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                // Dispose() ended the wait. The next loop pass reports the final failure.
+                            }
 #endif
                             // A late timer must recheck both deadlines before starting another request.
                             continue;
@@ -563,7 +616,10 @@ namespace RudderStack.Request
                         return BatchRequestOutcome.RetryableFailure;
                     }
 
-                    int limit = AttemptLimitMillis(Math.Min(remainingLifetime, remainingCycle));
+                    // MaxRetryTime bounds retries only. The first attempt keeps the full request timeout within the cycle.
+                    int limit = AttemptLimitMillis(state.Attempts == 0
+                        ? remainingCycle
+                        : Math.Min(remainingLifetime, remainingCycle));
                     lock (_pending)
                     {
                         state.Age.Start();
@@ -646,7 +702,9 @@ namespace RudderStack.Request
                                 try
                                 {
                                     result.Status = (int)response.StatusCode;
-                                    result.Text = response.StatusDescription;
+                                    result.Text = string.IsNullOrEmpty(response.StatusDescription)
+                                        ? response.StatusCode.ToString()
+                                        : response.StatusDescription;
                                     using (var stream = response.GetResponseStream())
                                     {
                                         var bytes = ReadDiagnosticPrefix(stream);
@@ -704,7 +762,9 @@ namespace RudderStack.Request
                         deadline.Token).ConfigureAwait(false))
                     {
                         result.Status = (int)response.StatusCode;
-                        result.Text = response.ReasonPhrase;
+                        result.Text = string.IsNullOrEmpty(response.ReasonPhrase)
+                            ? response.StatusCode.ToString()
+                            : response.ReasonPhrase;
                         IEnumerable<string> values;
                         if (response.Headers.TryGetValues("Retry-After", out values))
                         {
