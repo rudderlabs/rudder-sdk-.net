@@ -490,15 +490,46 @@ namespace RudderStack.Test.Request
 
                 handler.Close();
                 handler.QueuePendingFailures();
+                var caller = Thread.CurrentThread.ManagedThreadId;
+                var handlerThread = new TaskCompletionSource<int>();
+                client.Failed += (action, ex) => handlerThread.TrySetResult(Thread.CurrentThread.ManagedThreadId);
                 handler.FailRetained(batch);
                 handler.FailRetained(batch);
 
+                Assert.AreNotEqual(caller, await handlerThread.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+                await Task.Delay(100);
                 Assert.AreEqual(1, failures.Count);
                 Assert.IsTrue(failures[0].IsFinal);
                 Assert.AreEqual(DeliveryFailureKind.RetryExhausted, failures[0].Kind);
                 Assert.AreEqual(503, failures[0].StatusCode);
                 Assert.AreEqual(1, client.Statistics.Failed);
                 Assert.IsFalse(handler.CanRetryBefore(batch, int.MaxValue));
+            }
+        }
+
+        [Test]
+        public async Task DisposedBatchWithoutAnAttemptHasNoRetryReason()
+        {
+            var mockHttp = new Mock<HttpMessageHandler>();
+            using (var client = new RudderClient("key", new RudderConfig("https://dataplane.test")))
+            using (var http = new HttpClient(mockHttp.Object))
+            {
+                var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(1), http, new Backo());
+                var batch = new Batch("key", new List<BaseAction> { new Track("user", "event", null, null) });
+                var failure = new TaskCompletionSource<APIException>();
+                client.Failed += (action, ex) => failure.TrySetResult((APIException)ex);
+                Assert.AreEqual(BatchRequestOutcome.RetryableFailure,
+                    await handler.MakeRequestWithOutcome(batch, TimeSpan.Zero));
+
+                handler.Close();
+                handler.FailRetained(batch);
+
+                var final = await failure.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                Assert.AreEqual(DeliveryFailureKind.RetryExhausted, final.Kind);
+                Assert.AreEqual(0, final.Attempts);
+                Assert.IsEmpty(final.RetryReason);
+                mockHttp.Protected().Verify("SendAsync", Times.Never(),
+                    ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
             }
         }
 
