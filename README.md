@@ -32,13 +32,19 @@ Install-Package RudderAnalytics -Version 2.0.3
 ```
 <!-- x-release-please-end -->
 
+## Migrating to v3
+
+See [MIGRATION.md](./MIGRATION.md) for breaking changes in `v3.0.0`, including the required `dataPlaneUrl`, enriched `APIException` details on `Failed`, and bounded `Flush()` behavior.
+
 ## Migrating from v1 to v2
 
 The Gzip feature is enabled by default in the .NET SDK from version `2.0.0`. Refer to [Gzipping requests](#gzipping-requests) section for more details.
 
 ## Initialize the ```Client```
 
-```
+`dataPlaneUrl` is required (there is no default host). Code that omits it does not compile. A `string` URL value that is `null`, blank, or not a valid `http://` or `https://` URL throws `ArgumentException` at setup.
+
+```csharp
 using RudderStack;
 
 RudderAnalytics.Initialize(
@@ -46,6 +52,8 @@ RudderAnalytics.Initialize(
     new RudderConfig(dataPlaneUrl: DATA_PLANE_URL)
 );
 ```
+
+Subscribe to `RudderAnalytics.Client.Failed` to inspect the HTTP status and reason. When `APIException.IsFinal` is false, the SDK retains the event for retry. A queued `Flush()` waits up to 45 seconds for delivery. It queues retained-failure notifications before returning. Your `Failed` handler can run after the call returns. Keep the client open for background delivery. See the [migration guide](./MIGRATION.md) for retry limits and final outcomes.
 
 ## Gzipping requests
 
