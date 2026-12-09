@@ -289,11 +289,27 @@ namespace RudderStack.Flush
 
                     if (outcome == BatchRequestOutcome.RetryableFailure)
                     {
-                        // Retain retryable batches for background recovery on the next flush interval.
-                        _retryBatches.Enqueue(batch);
+                        Retain(batch);
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// Retains a retryable batch for background recovery on the next flush interval.
+        /// After Dispose(), reports the batch as a final failure instead.
+        /// </summary>
+        private void Retain(Batch batch)
+        {
+            lock (_semaphoreLock)
+            {
+                if (!_disposed)
+                {
+                    _retryBatches.Enqueue(batch);
+                    return;
+                }
+            }
+            (_requestHandler as IOutcomeRequestHandler)?.FailRetained(batch);
         }
 
         public async Task Process(BaseAction action)
@@ -353,6 +369,17 @@ namespace RudderStack.Flush
             Logger.Debug("Disposing AsyncIntervalFlushHandler");
             _timer?.Dispose();
             _continue?.Cancel();
+            // Give every retained batch one final outcome. Retain() handles batches that a worker returns later.
+            var outcomeHandler = _requestHandler as IOutcomeRequestHandler;
+            if (outcomeHandler != null)
+            {
+                outcomeHandler.Close();
+                Batch retained;
+                while (_retryBatches.TryDequeue(out retained))
+                {
+                    outcomeHandler.FailRetained(retained);
+                }
+            }
             if (shouldDispose)
             {
 #if !NET35
