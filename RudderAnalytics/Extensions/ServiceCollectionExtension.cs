@@ -1,4 +1,5 @@
 #if NETSTANDARD2_0 || NET461 || NET5_0
+using System;
 using Microsoft.Extensions.DependencyInjection;
 #endif
 
@@ -7,17 +8,21 @@ namespace RudderStack.Extensions
     public static class ServiceCollectionExtension
     {
 #if NETSTANDARD2_0 || NET461 || NET5_0
-        public static void AddAnalytics(this IServiceCollection services, string writeKey, RudderConfig config = null)
+        public static IServiceCollection AddAnalytics(this IServiceCollection services, string writeKey, string dataPlaneUrl)
         {
-            RudderConfig configuration;
+            return AddAnalytics(services, writeKey, new RudderConfig(dataPlaneUrl));
+        }
 
-            if(config == null)
-                configuration = new RudderConfig();
-            else
-                configuration = config;
+        public static IServiceCollection AddAnalytics(this IServiceCollection services, string writeKey, RudderConfig config)
+        {
+            if (config == null)
+            {
+                throw new ArgumentNullException(nameof(config), "Please supply a valid RudderConfig with a dataPlaneUrl to initialize.");
+            }
 
-            var client = new RudderClient(writeKey, configuration);
+            var client = new RudderClient(writeKey, config);
             services.AddSingleton<IRudderAnalyticsClient>(client);
+            return services;
         }
 #endif
     }

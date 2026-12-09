@@ -17,7 +17,7 @@ namespace RudderStack.Test.Extensions
         {
             var writeKey = "writeKey";
             var services = new ServiceCollection();
-            services.AddAnalytics(writeKey);
+            services.AddAnalytics(writeKey, "https://dataplane.test");
 
             var provider = services.BuildServiceProvider();
             var analyticsInstance = provider.GetRequiredService(typeof(IRudderAnalyticsClient));
@@ -33,7 +33,7 @@ namespace RudderStack.Test.Extensions
         {
             var writeKey = "writeKey";
             var threadCount = 10;
-            var config = new RudderConfig { Threads = threadCount };
+            var config = new RudderConfig("https://dataplane.test") { Threads = threadCount };
 
             var services = new ServiceCollection();
             services.AddAnalytics(writeKey, config);

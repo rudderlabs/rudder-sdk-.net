@@ -39,7 +39,7 @@ namespace RudderStack.Test
         [Test()]
         public void SynchronousFlushTest()
         {
-            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig().SetAsync(false), _mockRequestHandler.Object);
+            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test").SetAsync(false), _mockRequestHandler.Object);
             RudderAnalytics.Initialize(client);
             RudderAnalytics.Client.Succeeded += Client_Succeeded;
             RudderAnalytics.Client.Failed += Client_Failed;
@@ -58,7 +58,7 @@ namespace RudderStack.Test
         [Test()]
         public void AsynchronousFlushTest()
         {
-            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig().SetAsync(true), _mockRequestHandler.Object);
+            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test").SetAsync(true), _mockRequestHandler.Object);
             RudderAnalytics.Initialize(client);
 
             RudderAnalytics.Client.Succeeded += Client_Succeeded;
@@ -78,7 +78,7 @@ namespace RudderStack.Test
         [Test]
         public void AsynchronousFlushReportsAnOversizedAction()
         {
-            using (var client = new RudderClient("test-key", new RudderConfig().SetSend(false)))
+            using (var client = new RudderClient("test-key", new RudderConfig("https://dataplane.test").SetSend(false)))
             {
                 var failures = new List<BaseAction>();
                 var errors = new List<System.Exception>();
@@ -105,7 +105,7 @@ namespace RudderStack.Test
         [Test()]
         public async Task PerformanceTest()
         {
-            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig(), _mockRequestHandler.Object);
+            var client = new RudderClient(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test"), _mockRequestHandler.Object);
             RudderAnalytics.Initialize(client);
 
             RudderAnalytics.Client.Succeeded += Client_Succeeded;

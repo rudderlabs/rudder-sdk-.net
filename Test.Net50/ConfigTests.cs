@@ -16,7 +16,7 @@ namespace Test.Net50
         [SetUp]
         public void Init()
         {
-            _config = new RudderConfig();
+            _config = new RudderConfig("https://dataplane.test");
         }
 
         [Test]
@@ -151,8 +151,30 @@ namespace Test.Net50
         [Test]
         public void GetHostProperty()
         {
-            _config.SetHost("testHost.com");
-            Assert.AreEqual("testHost.com", _config.GetHost());
+            _config.SetHost("https://testHost.com");
+            Assert.AreEqual("https://testHost.com", _config.GetHost());
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase("   ")]
+        [TestCase("http://")]
+        [TestCase("https://")]
+        [TestCase("///")]
+        public void ConstructorRequiresValidDataPlaneUrl(string invalidUrl)
+        {
+            var ex = Assert.Throws<ArgumentException>(() => new RudderConfig(invalidUrl));
+            StringAssert.Contains("dataPlaneUrl", ex.Message);
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase("   ")]
+        [TestCase("https://")]
+        public void SetHostRequiresValidDataPlaneUrl(string invalidUrl)
+        {
+            var ex = Assert.Throws<ArgumentException>(() => _config.SetHost(invalidUrl));
+            StringAssert.Contains("dataPlaneUrl", ex.Message);
         }
     }
 }

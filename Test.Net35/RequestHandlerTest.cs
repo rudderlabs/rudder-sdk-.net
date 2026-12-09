@@ -28,7 +28,7 @@ namespace RudderStack.Test
         public void HeaderTestNet35()
         {
             // Arrange: Init SDK:
-            RudderAnalytics.Initialize(Constants.WRITE_KEY, new RudderConfig().SetAsync(false));
+            RudderAnalytics.Initialize(Constants.WRITE_KEY, new RudderConfig("https://dataplane.test").SetAsync(false));
 
             // Act: Perform some tracking events:
             for (int i = 0; i < 10; i += 1)

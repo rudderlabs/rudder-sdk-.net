@@ -13,10 +13,11 @@ namespace RudderStack
         public static RudderClient Client { get; private set; }
 
         /// <summary>
-        /// Initialized the default RudderStack client with your API writeKey.
+        /// Initializes the default RudderStack client with your API writeKey and data plane URL.
         /// </summary>
         /// <param name="writeKey"></param>
-        public static void Initialize(string writeKey)
+        /// <param name="dataPlaneUrl"></param>
+        public static void Initialize(string writeKey, string dataPlaneUrl)
         {
             // avoiding double locking as recommended:
             // http://www.yoda.arachsys.com/csharp/singleton.html
@@ -24,7 +25,7 @@ namespace RudderStack
             {
                 if (Client == null)
                 {
-                    Client = new RudderClient(writeKey);
+                    Client = new RudderClient(writeKey, dataPlaneUrl);
                 }
             }
         }

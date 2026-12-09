@@ -16,17 +16,18 @@ namespace Sloth.Enterprise
             var filePath = parentPath + "\\.env";
             DotEnv.Load(filePath);
             var writeKey = Environment.GetEnvironmentVariable("WRITE_KEY");
+            var dataPlaneUrl = Environment.GetEnvironmentVariable("DATA_PLANE_URL");
 
             if (string.IsNullOrWhiteSpace(writeKey)) throw new ArgumentException(nameof(writeKey));
+            if (string.IsNullOrWhiteSpace(dataPlaneUrl)) throw new ArgumentException(nameof(dataPlaneUrl));
 
-            OnExecute(writeKey);
+            OnExecute(writeKey, dataPlaneUrl);
         }
 
-        private static void OnExecute(string writeKey)
+        private static void OnExecute(string writeKey, string dataPlaneUrl)
         {
-            var config = new RudderConfig()
+            var config = new RudderConfig(dataPlaneUrl)
                 .SetMaxQueueSize(100000)
-                .SetHost("https://hosted.rudderlabs.com")
                 .SetMaxBatchSize(40);
             //.SetRequestCompression(true);
 

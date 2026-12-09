@@ -34,25 +34,30 @@ namespace RudderStack
         #region Initialization
 
         /// <summary>
-        /// Creates a new REST client with a specified API writeKey and default config
+        /// Creates a new REST client with a specified API writeKey and data plane URL
         /// </summary>
         /// <param name="writeKey"></param>
-        public RudderClient(string writeKey) : this(writeKey, new RudderConfig()) { }
+        /// <param name="dataPlaneUrl"></param>
+        public RudderClient(string writeKey, string dataPlaneUrl) : this(writeKey, new RudderConfig(dataPlaneUrl)) { }
 
         /// <summary>
-        /// Creates a new REST client with a specified API writeKey and default config
+        /// Creates a new REST client with a specified API writeKey and config
         /// </summary>
         /// <param name="writeKey"></param>
         /// <param name="config"></param>
         public RudderClient(string writeKey, RudderConfig config) : this(writeKey, config, null)
         {
-            if (string.IsNullOrEmpty(writeKey))
-                throw new InvalidOperationException("Please supply a valid writeKey to initialize.");
-
         }
 
         internal RudderClient(string writeKey, RudderConfig config, IRequestHandler requestHandler)
         {
+            if (string.IsNullOrEmpty(writeKey))
+                throw new InvalidOperationException("Please supply a valid writeKey to initialize.");
+
+            if (config == null)
+                throw new ArgumentNullException(nameof(config), "Please supply a valid RudderConfig with a dataPlaneUrl to initialize.");
+
+            RudderConfig.ValidateDataPlaneUrl(config.DataPlaneUrl);
 
             this.Statistics = new Statistics();
 
