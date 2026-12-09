@@ -472,8 +472,8 @@ namespace RudderStack.Request
                     var batch = entry.Key;
                     var state = entry.Value;
                     if (state.LastFailure == null) continue;
-                    if (state.Notification != null && !state.Notification.IsCompleted &&
-                        state.ReportedFailure == state.LastFailure && state.ReportedAttempts == state.Attempts) continue;
+                    // Report each failed attempt once. A later flush reports again only after a newer attempt fails.
+                    if (state.ReportedFailure == state.LastFailure && state.ReportedAttempts == state.Attempts) continue;
 
                     var failure = state.Describe(DeliveryFailureKind.Retrying);
                     Action report = () =>

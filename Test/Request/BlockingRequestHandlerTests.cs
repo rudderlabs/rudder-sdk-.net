@@ -443,6 +443,34 @@ namespace RudderStack.Test.Request
         }
 
         [Test]
+        public async Task RepeatedFlushWithoutANewAttemptReportsTheFailedAttemptOnce()
+        {
+            var mockHttp = new Mock<HttpMessageHandler>();
+            mockHttp.Protected().Setup<Task<HttpResponseMessage>>("SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+                .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("down") });
+            using (var client = new RudderClient("key", new RudderConfig("https://dataplane.test")))
+            using (var http = new HttpClient(mockHttp.Object))
+            {
+                var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(1), http,
+                    new Backo(min: 10000, jitter: 0));
+                var batch = new Batch("key", new List<BaseAction> { new Track("user", "event", null, null) });
+                var reports = 0;
+                client.Failed += (action, ex) => Interlocked.Increment(ref reports);
+                Assert.AreEqual(BatchRequestOutcome.RetryableFailure,
+                    await handler.MakeRequestWithOutcome(batch, TimeSpan.FromMilliseconds(200)));
+
+                handler.QueuePendingFailures();
+                await Task.Delay(200);
+                handler.QueuePendingFailures();
+                await Task.Delay(200);
+
+                Assert.AreEqual(1, reports);
+                handler.Close();
+            }
+        }
+
+        [Test]
         public async Task ClosedHandlerReportsOneFinalFailurePerRetainedBatchAndNoRetryingReport()
         {
             var mockHttp = new Mock<HttpMessageHandler>();
