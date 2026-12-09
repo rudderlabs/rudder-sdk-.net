@@ -16,7 +16,7 @@ namespace RudderStack.Flush
         Task Process(BaseAction action);
 
         /// <summary>
-        /// Blocks until all processing messages are flushed to the server
+        /// Waits for queued delivery for up to 45 seconds. Pending retries continue while the client is open.
         /// </summary>
         void Flush();
     }

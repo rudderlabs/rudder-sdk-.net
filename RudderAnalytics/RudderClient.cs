@@ -26,7 +26,10 @@ namespace RudderStack
 
         #region Events
 
+        /// <inheritdoc />
         public event FailedHandler Failed;
+
+        /// <inheritdoc />
         public event SucceededHandler Succeeded;
 
         #endregion
@@ -68,15 +71,7 @@ namespace RudderStack
             {
                 if (config.Send)
                 {
-                    if (config.MaxRetryTime.HasValue)
-                    {
-                        requestHandler = new BlockingRequestHandler(this, config.Timeout, new Backo(max: (Convert.ToInt32(config.MaxRetryTime.Value.TotalSeconds) * 1000), jitter: 5000));
-                    }
-                    else
-                    {
-                        requestHandler = new BlockingRequestHandler(this, config.Timeout);
-                    }
-
+                    requestHandler = new BlockingRequestHandler(this, config.Timeout);
                 }
                 else
                 {
@@ -359,13 +354,30 @@ namespace RudderStack
 
         internal void RaiseSuccess(BaseAction action)
         {
-            if (Succeeded != null) Succeeded(action);
+            try
+            {
+                Succeeded?.Invoke(action);
+            }
+            catch (System.Exception ex)
+            {
+                Logger.Error("Success handler threw " + ex.GetType().Name);
+            }
         }
 
         internal void RaiseFailure(BaseAction action, System.Exception e)
         {
-            Statistics.IncrementFailed();
-            if (Failed != null) Failed(action, e);
+            if (!(e is Exception.APIException api) || api.IsFinal)
+            {
+                Statistics.IncrementFailed();
+            }
+            try
+            {
+                Failed?.Invoke(action, e);
+            }
+            catch (System.Exception ex)
+            {
+                Logger.Error("Failure handler threw " + ex.GetType().Name);
+            }
         }
 
         /// <summary>
