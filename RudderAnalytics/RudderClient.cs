@@ -26,7 +26,10 @@ namespace RudderStack
 
         #region Events
 
+        /// <inheritdoc />
         public event FailedHandler Failed;
+
+        /// <inheritdoc />
         public event SucceededHandler Succeeded;
 
         #endregion

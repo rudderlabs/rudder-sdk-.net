@@ -236,7 +236,7 @@ namespace RudderStack.Test.Request
                 client.Track("user", "large error");
                 client.Flush();
                 Assert.AreEqual(401, captured.StatusCode);
-                Assert.AreEqual(new string('x', 64 * 1024), captured.ServerMessage);
+                Assert.AreEqual(new string('x', 64 * 1024), captured.Reason);
                 Assert.AreEqual(1, server.Requests);
             }
         }

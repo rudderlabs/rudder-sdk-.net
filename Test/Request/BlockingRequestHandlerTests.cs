@@ -216,7 +216,6 @@ namespace RudderStack.Test.Request
                         Assert.Greater(final.Elapsed, pending.Elapsed);
                         Assert.AreEqual(0, final.StatusCode);
                         Assert.IsEmpty(final.StatusText);
-                        Assert.IsEmpty(final.ServerMessage);
                         Assert.AreEqual("offline", final.Reason);
                     }
                 }
@@ -423,7 +422,7 @@ namespace RudderStack.Test.Request
                 Assert.AreEqual(DeliveryFailureKind.RetryExhausted, failure.Kind);
                 Assert.AreEqual(1, failure.Attempts);
                 Assert.AreEqual(503, failure.StatusCode);
-                Assert.AreEqual("down", failure.ServerMessage);
+                Assert.AreEqual("down", failure.Reason);
                 mockHttp.Protected().Verify("SendAsync", Times.Once(),
                     ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
             }
@@ -457,7 +456,7 @@ namespace RudderStack.Test.Request
                 var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(1), http, new Backo());
                 await handler.MakeRequest(new Batch("key", new List<BaseAction> { new Track("user", "event", null, null) }));
                 Assert.AreEqual(64 * 1024, body.BytesRead);
-                Assert.AreEqual(64 * 1024, failure.ServerMessage.Length);
+                Assert.AreEqual(64 * 1024, failure.Reason.Length);
                 Assert.AreEqual(DeliveryFailureKind.Terminal, failure.Kind);
             }
         }
