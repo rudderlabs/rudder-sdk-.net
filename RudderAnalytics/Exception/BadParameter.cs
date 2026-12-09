@@ -59,7 +59,7 @@ namespace RudderStack.Exception
 
         /// <summary>
         /// The reason of the last failed attempt, for example <c>server-503</c>, <c>invalid-write-key</c>,
-        /// <c>client-timeout</c> or <c>client-network</c>.
+        /// <c>client-timeout</c> or <c>client-network</c>. Empty when the client was disposed before the first attempt.
         /// </summary>
         public string RetryReason { get; }
 

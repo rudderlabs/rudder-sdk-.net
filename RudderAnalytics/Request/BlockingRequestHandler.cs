@@ -443,7 +443,7 @@ namespace RudderStack.Request
                 ? state.Describe(DeliveryFailureKind.RetryExhausted)
                 : new APIException(0, string.Empty, "The client was disposed before the batch was sent.",
                     new ObjectDisposedException(nameof(RudderClient)), DeliveryFailureKind.RetryExhausted,
-                    state.Attempts, state.Age.Elapsed, "client-network");
+                    state.Attempts, state.Age.Elapsed, string.Empty);
             Action report = () =>
             {
                 try
@@ -455,11 +455,12 @@ namespace RudderStack.Request
                     // A throwing application log handler must not stop the other final reports.
                 }
             };
+            // Run handlers on the thread pool, so a blocked handler cannot stall Dispose().
             // Keep the final report after a retrying report that is still queued for the same batch.
             if (notification != null && !notification.IsCompleted)
                 notification.ContinueWith(_ => report(), TaskScheduler.Default);
             else
-                report();
+                Task.Factory.StartNew(report, CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default);
         }
 
         public void QueuePendingFailures()
