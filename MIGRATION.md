@@ -112,7 +112,7 @@ client.Failed += (action, exception) =>
 - **`Failed` can fire before the final outcome.** While the SDK retains a batch for retry, a flush raises `Failed` with `IsFinal == false`. A 2.x handler that alerts, counts, or resubmits on every `Failed` call now misfires. Check `IsFinal` first, as in the example above.
 - **Handler exceptions are swallowed.** An exception thrown by a `Failed` or `Succeeded` handler is logged and does not reach the SDK or your code.
 - **HTTP `408` is retried.** In 2.x, a `408` was a final failure.
-- **Handlers can run concurrently.** `Failed` and `Succeeded` handlers run on thread-pool threads. Handlers for different batches can run at the same time, and they can run after `Flush()` returns or after `Dispose()`. Make handlers thread-safe and do not call `Flush()` or `FlushAsync()` from a handler.
+- **Handlers can run concurrently.** Handlers can run on a thread-pool thread or on the calling thread. For example, oversized events and direct sends can raise `Failed` on the calling thread. Handlers for different batches can run at the same time, and they can run after `Flush()` returns or after `Dispose()`. Make handlers thread-safe and do not call `Flush()` or `FlushAsync()` from a handler.
 
 ---
 
@@ -120,7 +120,7 @@ client.Failed += (action, exception) =>
 
 In queued mode (`async: true`, the default), each call to `Flush()` or `FlushAsync()` has one 45-second deadline across batches, requests, retry delays, and workers. A flush can return earlier when delivery completes or all pending retries are due at or after its deadline. An application handler can remain blocked after the foreground deadline. The flush returns while the handler continues on a worker.
 
-The first delivery attempt starts a separate elapsed-time budget for the batch. The default is five minutes and at most ten HTTP attempts, including the first. For example, `SetMaxRetryTime(TimeSpan.FromMinutes(2))` allows two minutes across foreground and background attempts. The budget limits retries only: the first attempt always gets the full request timeout, so `SetMaxRetryTime(TimeSpan.Zero)` allows one attempt. Each queued flush still has its own 45-second wait.
+The first delivery attempt starts a separate elapsed-time budget for the batch. The default is five minutes and at most ten HTTP attempts, including the first. For example, `SetMaxRetryTime(TimeSpan.FromMinutes(2))` allows two minutes across foreground and background attempts. The budget limits retries only: the first attempt gets the full request timeout within the flush deadline, so `SetMaxRetryTime(TimeSpan.Zero)` allows one attempt. Each queued flush still has its own 45-second wait.
 
 In direct mode (`async: false`), there is no retry queue. `SetMaxRetryTime` still sets the backoff limit, but each send also stops after 45 seconds or ten HTTP attempts, whichever comes first. For example, the 2.x setting `SetMaxRetryTime(TimeSpan.FromMinutes(2))` now retries for at most 45 seconds.
 
@@ -128,8 +128,8 @@ Transport failures, HTTP `408`, `429`, and `5xx` responses can retry with the sa
 
 On `HttpClient` targets, the SDK requests response headers first and reads up to 64 KiB from the error stream. On .NET Framework 3.5, it reads the same prefix through `HttpWebRequest`. Some Mono versions buffer an error response before exposing its headers. The SDK disables that buffering when the runtime supports it. If the runtime withholds the status until a read fails, the SDK can report only the transport failure.
 
-Before returning, a flush queues a `Failed` notification for each retained batch with a new failed attempt. Its handler receives `Kind == DeliveryFailureKind.Retrying` and `IsFinal == false` and can run after the flush returns. Each failed attempt is reported once: a later flush reports the batch again only after a newer attempt fails. The SDK delivers the batch’s final outcome after its queued retry notifications finish.
+Before returning, a flush queues a `Failed` notification for the latest new failure of each retained batch. Its handler receives `Kind == DeliveryFailureKind.Retrying` and `IsFinal == false` and can run after the flush returns. If several attempts fail between flushes, only the latest failure is reported. Starting a retry does not repeat the preceding failure. The SDK delivers the batch’s final outcome after its queued retry notifications finish.
 
 Keep the client alive so the background timer can retry. Resubmitting the event can duplicate delivery. A terminal HTTP rejection produces one final `Terminal` report per event. Exhausting either retry budget produces one final `RetryExhausted` report per event. Successful recovery raises `Succeeded`.
 
-`Dispose()` stops the timer and cancels the flush loop. It does not send queued events. Each batch that the SDK retains for retry gets one final `RetryExhausted` report per event. An in-flight send finishes its current attempt, then gets a final report instead of another retry.
+`Dispose()` stops the timer and cancels the flush loop. It does not send queued events. For retained batches, the SDK increments `Statistics.Failed` for each event before it queues final `RetryExhausted` notifications. Callbacks after `Dispose()` are best effort. The process can exit before they run. An in-flight send finishes its current attempt, then gets a final report instead of another retry.
