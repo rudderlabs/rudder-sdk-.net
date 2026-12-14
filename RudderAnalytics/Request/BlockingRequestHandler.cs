@@ -268,7 +268,9 @@ namespace RudderStack.Request
 
         // Set when the client is disposed. Then no retry starts and no retrying report is queued.
         private volatile bool _closed;
+#if !NET35
         private readonly CancellationTokenSource _closing = new CancellationTokenSource();
+#endif
 
         private sealed class RetryState
         {
@@ -279,7 +281,6 @@ namespace RudderStack.Request
             internal long NextAttemptMillis;
             internal AttemptResult LastFailure;
             internal AttemptResult ReportedFailure;
-            internal int ReportedAttempts;
             internal Task Notification;
 
             internal RetryState(Backo backoff, long lifetimeMillis)
@@ -424,8 +425,16 @@ namespace RudderStack.Request
 
         public void Close()
         {
-            _closed = true;
+            // Stop new delay registrations before cancelling and disposing the source.
+            lock (_pending)
+            {
+                if (_closed) return;
+                _closed = true;
+            }
+#if !NET35
             _closing.Cancel();
+            _closing.Dispose();
+#endif
         }
 
         public void FailRetained(Batch batch)
@@ -444,11 +453,13 @@ namespace RudderStack.Request
                 : new APIException(0, string.Empty, "The client was disposed before the batch was sent.",
                     new ObjectDisposedException(nameof(RudderClient)), DeliveryFailureKind.RetryExhausted,
                     state.Attempts, state.Age.Elapsed, string.Empty);
+            // Record the loss even if the process exits before the callbacks run.
+            foreach (var action in batch.batch) _client.Statistics.IncrementFailed();
             Action report = () =>
             {
                 try
                 {
-                    Fail(batch, failure, (long)failure.Elapsed.TotalMilliseconds);
+                    Fail(batch, failure, (long)failure.Elapsed.TotalMilliseconds, alreadyCounted: true);
                 }
                 catch (System.Exception)
                 {
@@ -473,8 +484,8 @@ namespace RudderStack.Request
                     var batch = entry.Key;
                     var state = entry.Value;
                     if (state.LastFailure == null) continue;
-                    // Report each failed attempt once. A later flush reports again only after a newer attempt fails.
-                    if (state.ReportedFailure == state.LastFailure && state.ReportedAttempts == state.Attempts) continue;
+                    // Report only the latest new failure, even if the next attempt has started.
+                    if (state.ReportedFailure == state.LastFailure) continue;
 
                     var failure = state.Describe(DeliveryFailureKind.Retrying);
                     Action report = () =>
@@ -489,7 +500,6 @@ namespace RudderStack.Request
                         }
                     };
                     state.ReportedFailure = state.LastFailure;
-                    state.ReportedAttempts = state.Attempts;
                     _lastNotification = _lastNotification == null || _lastNotification.IsCompleted
                         ? Task.Factory.StartNew(report, CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default)
                         : _lastNotification.ContinueWith(_ => report(), TaskScheduler.Default);
@@ -598,7 +608,13 @@ namespace RudderStack.Request
 #else
                             try
                             {
-                                await Task.Delay((int)delay, _closing.Token).ConfigureAwait(false);
+                                Task wait;
+                                lock (_pending)
+                                {
+                                    if (_closed) break;
+                                    wait = Task.Delay((int)delay, _closing.Token);
+                                }
+                                await wait.ConfigureAwait(false);
                             }
                             catch (OperationCanceledException)
                             {
@@ -769,10 +785,9 @@ namespace RudderStack.Request
                         IEnumerable<string> values;
                         if (response.Headers.TryGetValues("Retry-After", out values))
                         {
-                            foreach (string value in values)
+                            using (var headers = values.GetEnumerator())
                             {
-                                result.RetryAfterMillis = ParseRetryAfter(value);
-                                break;
+                                if (headers.MoveNext()) result.RetryAfterMillis = ParseRetryAfter(headers.Current);
                             }
                         }
                         if (!result.Accepted && response.Content != null)
@@ -816,7 +831,7 @@ namespace RudderStack.Request
                     int count = Math.Min(buffer.Length, DiagnosticByteLimit - (int)body.Length);
                     int read = await stream.ReadAsync(buffer, 0, count, token).ConfigureAwait(false);
                     if (read == 0) break;
-                    body.Write(buffer, 0, read);
+                    await body.WriteAsync(buffer, 0, read, token).ConfigureAwait(false);
                 }
                 // Decode only the captured prefix. Preserve the response charset and BOM handling.
                 var charset = content.Headers.ContentType?.CharSet;
@@ -824,7 +839,7 @@ namespace RudderStack.Request
                 body.Position = 0;
                 using (var reader = new StreamReader(body, encoding, true))
                 {
-                    return reader.ReadToEnd();
+                    return await reader.ReadToEndAsync().ConfigureAwait(false);
                 }
             }
         }
@@ -878,11 +893,12 @@ namespace RudderStack.Request
                 : 0;
         }
 
-        private void Fail(Batch batch, System.Exception e, long duration)
+        private void Fail(Batch batch, System.Exception e, long duration, bool alreadyCounted = false)
         {
             foreach (BaseAction action in batch.batch)
             {
-                _client.RaiseFailure(action, e);
+                if (alreadyCounted) _client.NotifyFailure(action, e);
+                else _client.RaiseFailure(action, e);
             }
 
             Logger.Info("RudderStack request failed.", new Dict

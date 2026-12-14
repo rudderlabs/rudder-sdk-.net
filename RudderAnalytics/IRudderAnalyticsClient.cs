@@ -19,8 +19,9 @@ namespace RudderStack
         /// <c>IsFinal == false</c> means that the SDK still retries the batch.
         /// </summary>
         /// <remarks>
-        /// Handlers run on thread-pool threads. Handlers for different batches can run at the same time, and they can
-        /// run after <c>Flush()</c> returns or after <c>Dispose()</c>. Make handlers thread-safe and return quickly.
+        /// Handlers can run on the calling thread or a thread-pool thread. Different batches can report concurrently,
+        /// even after <c>Flush()</c> returns. Notifications after <c>Dispose()</c> are best effort.
+        /// Make handlers thread-safe and return quickly.
         /// Do not call <c>Flush()</c> or <c>FlushAsync()</c> from a handler, because that can hold a delivery slot
         /// for up to the 45-second flush deadline.
         /// </remarks>

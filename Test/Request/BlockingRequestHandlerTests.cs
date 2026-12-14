@@ -402,9 +402,9 @@ namespace RudderStack.Test.Request
             var mockHttp = new Mock<HttpMessageHandler>();
             mockHttp.Protected().Setup<Task<HttpResponseMessage>>("SendAsync",
                 ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
-                .Returns(async () =>
+                .Returns(async (HttpRequestMessage request, CancellationToken token) =>
                 {
-                    await Task.Delay(100);
+                    await Task.Delay(100, token);
                     return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("down") };
                 });
             using (var client = new RudderClient("key", new RudderConfig("https://dataplane.test")
@@ -439,6 +439,46 @@ namespace RudderStack.Test.Request
                 await handler.MakeRequest(new Batch("key", new List<BaseAction> { new Track("user", "event", null, null) }));
                 Assert.AreEqual(401, failure.StatusCode);
                 Assert.AreEqual(HttpStatusCode.Unauthorized.ToString(), failure.StatusText);
+            }
+        }
+
+        [Test]
+        public async Task FlushDuringRetryDoesNotRepeatThePreviousFailure()
+        {
+            var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var mockHttp = new Mock<HttpMessageHandler>();
+            mockHttp.Protected().SetupSequence<Task<HttpResponseMessage>>("SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+                .ReturnsAsync(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))
+                .Returns(() =>
+                {
+                    started.TrySetResult(true);
+                    return response.Task;
+                });
+            using (var client = new RudderClient("key", new RudderConfig("https://dataplane.test")))
+            using (var http = new HttpClient(mockHttp.Object))
+            {
+                var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(5), http,
+                    new Backo(min: 500, jitter: 0));
+                var batch = new Batch("key", new List<BaseAction> { new Track("user", "event", null, null) });
+                var reports = 0;
+                client.Failed += (action, ex) => Interlocked.Increment(ref reports);
+                Assert.AreEqual(BatchRequestOutcome.RetryableFailure,
+                    await handler.MakeRequestWithOutcome(batch, TimeSpan.FromMilliseconds(200)));
+                using (var flush = new AsyncIntervalFlushHandler(new SimpleBatchFactory("key"), handler,
+                    100, 1, 60000, 1, flushWaitTimeoutMillis: 100))
+                {
+                    await flush.FlushAsync().WaitAsync(TimeSpan.FromSeconds(1));
+                    var retry = handler.MakeRequestWithOutcome(batch, null);
+                    await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    await flush.FlushAsync().WaitAsync(TimeSpan.FromSeconds(1));
+                    response.SetResult(new HttpResponseMessage(HttpStatusCode.OK));
+                    // Success waits for all pending reports for this batch.
+                    Assert.AreEqual(BatchRequestOutcome.Succeeded, await retry);
+                    Assert.AreEqual(1, reports);
+                }
+                handler.Close();
             }
         }
 
@@ -494,6 +534,7 @@ namespace RudderStack.Test.Request
                 var handlerThread = new TaskCompletionSource<int>();
                 client.Failed += (action, ex) => handlerThread.TrySetResult(Thread.CurrentThread.ManagedThreadId);
                 handler.FailRetained(batch);
+                Assert.AreEqual(1, client.Statistics.Failed);
                 handler.FailRetained(batch);
 
                 Assert.AreNotEqual(caller, await handlerThread.Task.WaitAsync(TimeSpan.FromSeconds(3)));

@@ -370,6 +370,11 @@ namespace RudderStack
             {
                 Statistics.IncrementFailed();
             }
+            NotifyFailure(action, e);
+        }
+
+        internal void NotifyFailure(BaseAction action, System.Exception e)
+        {
             try
             {
                 Failed?.Invoke(action, e);
