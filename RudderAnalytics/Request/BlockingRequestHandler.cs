@@ -269,6 +269,8 @@ namespace RudderStack.Request
         // Set when the client is disposed. Then no retry starts and no retrying report is queued.
         private volatile bool _closed;
 #if !NET35
+        // Only a queued worker calls Close(). Direct sends own their retry waits until
+        // they complete. The source has no wait handle or active registration after that.
         private readonly CancellationTokenSource _closing = new CancellationTokenSource();
 #endif
 

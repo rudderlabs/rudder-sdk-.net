@@ -510,8 +510,9 @@ namespace RudderStack.Test.Request
             }
         }
 
-        [Test]
-        public async Task ClosedHandlerReportsOneFinalFailurePerRetainedBatchAndNoRetryingReport()
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task ClosedHandlerCountsLossBeforeReportingOneFinalFailure(bool pendingReport)
         {
             var mockHttp = new Mock<HttpMessageHandler>();
             mockHttp.Protected().Setup<Task<HttpResponseMessage>>("SendAsync",
@@ -523,26 +524,54 @@ namespace RudderStack.Test.Request
                 var handler = new BlockingRequestHandler(client, TimeSpan.FromSeconds(1), http,
                     new Backo(min: 10000, jitter: 0));
                 var batch = new Batch("key", new List<BaseAction> { new Track("user", "event", null, null) });
-                var failures = new List<APIException>();
-                client.Failed += (action, ex) => { lock (failures) failures.Add((APIException)ex); };
+                var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var final = new TaskCompletionSource<APIException>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int retrying = 0, finals = 0, callbackThread = 0;
+                client.Failed += (action, ex) =>
+                {
+                    var failure = (APIException)ex;
+                    if (!failure.IsFinal)
+                    {
+                        Interlocked.Increment(ref retrying);
+                        entered.TrySetResult(true);
+                        release.Task.Wait(TimeSpan.FromSeconds(10));
+                        return;
+                    }
+                    callbackThread = Thread.CurrentThread.ManagedThreadId;
+                    Interlocked.Increment(ref finals);
+                    final.TrySetResult(failure);
+                };
                 Assert.AreEqual(BatchRequestOutcome.RetryableFailure,
                     await handler.MakeRequestWithOutcome(batch, TimeSpan.FromMilliseconds(200)));
 
-                handler.Close();
-                handler.QueuePendingFailures();
+                // A blocked retrying callback prevents the final report from starting.
+                // Counting inside that final report would leave the count at zero.
+                if (pendingReport)
+                {
+                    handler.QueuePendingFailures();
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                }
                 var caller = Thread.CurrentThread.ManagedThreadId;
-                var handlerThread = new TaskCompletionSource<int>();
-                client.Failed += (action, ex) => handlerThread.TrySetResult(Thread.CurrentThread.ManagedThreadId);
-                handler.FailRetained(batch);
-                Assert.AreEqual(1, client.Statistics.Failed);
-                handler.FailRetained(batch);
-
-                Assert.AreNotEqual(caller, await handlerThread.Task.WaitAsync(TimeSpan.FromSeconds(3)));
-                await Task.Delay(100);
-                Assert.AreEqual(1, failures.Count);
-                Assert.IsTrue(failures[0].IsFinal);
-                Assert.AreEqual(DeliveryFailureKind.RetryExhausted, failures[0].Kind);
-                Assert.AreEqual(503, failures[0].StatusCode);
+                try
+                {
+                    handler.Close();
+                    handler.QueuePendingFailures();
+                    handler.FailRetained(batch);
+                    if (pendingReport) Assert.IsFalse(final.Task.IsCompleted);
+                    Assert.AreEqual(1, client.Statistics.Failed);
+                    handler.FailRetained(batch);
+                }
+                finally
+                {
+                    release.TrySetResult(true);
+                }
+                var failure = await final.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                if (!pendingReport) Assert.AreNotEqual(caller, callbackThread);
+                Assert.AreEqual(pendingReport ? 1 : 0, retrying);
+                Assert.AreEqual(1, finals);
+                Assert.AreEqual(DeliveryFailureKind.RetryExhausted, failure.Kind);
+                Assert.AreEqual(503, failure.StatusCode);
                 Assert.AreEqual(1, client.Statistics.Failed);
                 Assert.IsFalse(handler.CanRetryBefore(batch, int.MaxValue));
             }
