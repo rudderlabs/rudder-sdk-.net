@@ -14,7 +14,22 @@ namespace RudderStack
         string WriteKey { get; }
         RudderConfig Config { get; }
 
+        /// <summary>
+        /// Raised when a delivery attempt fails. Check <see cref="Exception.APIException.IsFinal"/>: a report with
+        /// <c>IsFinal == false</c> means that the SDK still retries the batch.
+        /// </summary>
+        /// <remarks>
+        /// Handlers can run on the calling thread or a thread-pool thread. Different batches can report concurrently,
+        /// even after <c>Flush()</c> returns. Notifications after <c>Dispose()</c> are best effort.
+        /// Make handlers thread-safe and return quickly.
+        /// Do not call <c>Flush()</c> or <c>FlushAsync()</c> from a handler, because that can hold a delivery slot
+        /// for up to the 45-second flush deadline.
+        /// </remarks>
         event FailedHandler Failed;
+
+        /// <summary>
+        /// Raised when a batch is delivered. The same threading rules as <see cref="Failed"/> apply.
+        /// </summary>
         event SucceededHandler Succeeded;
 
         #region Identify
@@ -420,7 +435,7 @@ namespace RudderStack
         #endregion
 
         /// <summary>
-        /// Blocks until all messages are flushed
+        /// Waits for queued delivery for up to 45 seconds. Pending retries continue while the client is open.
         /// </summary>
         void Flush();
     }
