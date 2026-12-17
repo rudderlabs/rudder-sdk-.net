@@ -232,10 +232,13 @@ jobs:
         .\.sonar\scanner\dotnet-sonarscanner end /d:sonar.login="$env:SONAR_TOKEN"
 
     - name: Install the Report Generator tool
-      run: dotnet tool install -g dotnet-reportgenerator-globaltool
+      run: dotnet tool install -g dotnet-reportgenerator-globaltool --version 5.6.3
 
-    - name: Generate the Code Coverage Report
-      run: reportgenerator -reports:"Test.Net50/coverage/*/coverage.cobertura.xml" -targetdir:"Test.Net50/coveragereport" -reporttypes:"HtmlInline" -title:".Net50"
+    - name: Generate the coverage report and enforce minimum line coverage
+      run: >
+        reportgenerator -reports:"Test.Net50/coverage/*/coverage.cobertura.xml"
+        -targetdir:"Test.Net50/coveragereport" -reporttypes:"HtmlInline" -title:".Net50"
+        --minimumCoverageThresholds:lineCoverage=80
 
     - name: Archive code coverage results
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
