@@ -1,5 +1,14 @@
 #
 
+## [2.0.5](https://github.com/rudderlabs/rudder-sdk-.net/compare/v2.0.4...v2.0.5) (2026-12-18)
+
+
+### Miscellaneous
+
+* enforce 80% line coverage for the net5.0 tests ([#71](https://github.com/rudderlabs/rudder-sdk-.net/issues/71)) ([86f4191](https://github.com/rudderlabs/rudder-sdk-.net/commit/86f41917b1e612dc4d05765193054dabb4cf9522))
+* sdk-7751 add loopback http integration tests ([#72](https://github.com/rudderlabs/rudder-sdk-.net/issues/72)) ([ccba0fc](https://github.com/rudderlabs/rudder-sdk-.net/commit/ccba0fc3debd691cb6a3540709e14b4b17c9449a))
+* validate sample app builds in ci ([#69](https://github.com/rudderlabs/rudder-sdk-.net/issues/69)) ([b3c4ee6](https://github.com/rudderlabs/rudder-sdk-.net/commit/b3c4ee6291da58a86a1e83e1e90782bd0a7460cc))
+
 ## [2.0.4](https://github.com/rudderlabs/rudder-sdk-.net/compare/v2.0.3...v2.0.4) (2026-12-03)
 
 
