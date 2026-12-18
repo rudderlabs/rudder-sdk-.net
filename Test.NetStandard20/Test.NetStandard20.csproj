@@ -23,6 +23,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Test\LoopbackHttpIntegrationTests.cs" Link="LoopbackHttpIntegrationTests.cs" />
     <ProjectReference Include="..\RudderAnalytics\RudderAnalytics.csproj" Properties="TargetFramework=netstandard2.0" />
   </ItemGroup>
 
